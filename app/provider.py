@@ -43,7 +43,7 @@ SUBTITLE_SPLIT = re.compile(r"\s*:\s*|\s+-\s+|\s*[–—]\s*")
 
 TMDB_API = "https://api.themoviedb.org/3"
 TMDB_HOST = "api.themoviedb.org"
-TMDB_IMAGE = "https://image.tmdb.org/t/p/original"
+TMDB_IMAGE = "https://image.tmdb.org/t/p/w342"
 TMDB_LANGUAGE = "en-US"
 TMDB_KIND = {"movie": "movie", "tv": "tv"}
 API_KEY_V3 = re.compile(r"^[0-9a-f]{32}$", re.I)
@@ -133,6 +133,10 @@ class Client:
             return None
 
     def _cache_put(self, url, status, body):
+        #----- an identical answer leaves the file alone.
+        held = self._cache_get(url)
+        if held is not None and held.get("status") == status and held.get("body") == body:
+            return
         try:
             with open(self._cache_path(url), "w") as fh:
                 json.dump({"url": url, "status": status, "body": body}, fh)
@@ -186,16 +190,6 @@ class Client:
         if status == 200:
             self._cache_put(url, status, body)
         return status, body
-
-    def fetch_json(self, url):
-        status, body = self.fetch(url)
-        if status != 200:
-            raise ProviderError("%s returned HTTP %d" % (url, status))
-        try:
-            return json.loads(body)
-        except ValueError as exc:
-            raise ProviderError("%s did not return JSON: %s" % (url, exc))
-
 
 def _year(value):
     m = re.search(r"(\d{4})", str(value or ""))
@@ -773,16 +767,12 @@ class Provider:
             )
             candidate["outcome"] = "started in %s, not %s" % (ids["year"], year)
             return None
-        tvdb_from = "tmdb external ids" if ids["tvdb"] else None
         notes = _filled(ids, pinned, "tv")
-        if not tvdb_from and ids["tvdb"]:
-            tvdb_from = "the rung's own id"
         candidate["outcome"] = _accepted_outcome("tv", ids)
         return {
             "show": candidate.get("label") or name,
             "show_year": ids["year"],
             "tvdb": ids["tvdb"],
-            "tvdb_from": tvdb_from,
             "tmdb": ids["tmdb"],
             "notes": notes,
         }
@@ -811,8 +801,7 @@ class Provider:
         if kind == "movie":
             result.update({"title": label, "year": year})
         else:
-            result.update({"show": label, "show_year": year,
-                           "tvdb_from": "operator" if chosen.get("tvdb") else ("tmdb external ids" if ids.get("tvdb") else None)})
+            result.update({"show": label, "show_year": year})
         return result
 
     #----- The best match for a hold the operator has to settle
@@ -950,12 +939,10 @@ class Provider:
                 "episode": resolved["episode"],
                 "episode_last": None,
                 "tvdb": resolved["tvdb"],
-                "tvdb_from": resolved.get("tvdb_from"),
                 "tmdb": resolved["tmdb"],
                 "notes": list(resolved.get("notes") or []),
                 "match_method": "manual",
                 "match_score": None,
-                "order_warnings": [],
                 "identified_from": "manual",
                 "manual": True,
                 "missing": [],
@@ -1044,12 +1031,10 @@ class Provider:
             "episode": entry["episode"],
             "episode_last": episode_last,
             "tvdb": resolved["tvdb"],
-            "tvdb_from": resolved.get("tvdb_from"),
             "tmdb": resolved["tmdb"],
             "notes": notes,
             "match_method": how,
             "match_score": score,
-            "order_warnings": [],
             "identified_from": resolved.get("identified_from"),
             "missing": [],
         }
@@ -1305,7 +1290,6 @@ def _manual_identity(chosen, kind):
         "manual": True, "notes": notes,
         "show": name, "show_year": year,
         "tvdb": chosen.get("tvdb") or None, "tmdb": chosen.get("tmdb") or None,
-        "tvdb_from": "operator" if chosen.get("tvdb") else None,
         "season": chosen.get("season"), "episode": chosen.get("episode"),
         "episode_title": chosen.get("episode_title") or None,
     }

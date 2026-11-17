@@ -20,6 +20,7 @@ services:
       CERT_DIR: /certs
       TLS_CERT_FILE: fullchain.pem
       TLS_KEY_FILE: privkey.pem
+      TLS_HOSTNAMES: localhost,127.0.0.1
 
       WEB_PORT: 443
       DRY_RUN: 0
@@ -30,7 +31,8 @@ services:
       - ${MEDIA_ROOT:?set MEDIA_ROOT in .env}:/media
       - ${MEDIA_ENCODE:?set MEDIA_ENCODE in .env}:/encode
       - ${MEDIA_CONFIG:?set MEDIA_CONFIG in .env}:/config
-      - ${CERT_PATH:?set CERT_PATH in .env}:/certs:ro
+      #----- Supplies a certificate when the leading marker is removed;  without it the container generates a self-signed pair
+      #----- - ${CERT_PATH:?set CERT_PATH in .env}:/certs:ro
       - ${MOVIES_PATH:?set MOVIES_PATH in .env}:/library/movies:ro
       - ${TV_PATH:?set TV_PATH in .env}:/library/tv:ro
 

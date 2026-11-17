@@ -26,8 +26,6 @@ HEVC_QSV_PRESET = "veryslow"
 HEVC_QSV_GLOBAL_QUALITY = 22
 HEVC_DEVICES = "both"
 
-RENDER_NODE = os.environ.get("RENDER_NODE", "/dev/dri/renderD128")
-
 PASSTHROUGH = "passthrough"
 ENCODE = "encode"
 
@@ -141,9 +139,9 @@ PARAM_KEYS = (
 ) + rules.CLASS_KEYS
 
 
-def encoder_params(profile, render_node=None):
+def encoder_params(profile, render_node):
     out = {key: profile.get(key) for key in PARAM_KEYS}
-    out["render_node"] = render_node or RENDER_NODE
+    out["render_node"] = render_node
     return out
 
 
@@ -287,18 +285,15 @@ def sdr_stamp_primaries(video, profile=None):
     return SDR_PRIMARIES_SD if is_sd(video, profile) else SDR_PRIMARIES_HD
 
 
-def _map_args():
-    return [
-        "-map", "0:v:0",
-        "-map", "0:a",
-        "-map", "0:s?",
-        "-map", "0:t?",
-        "-map_chapters", "0",
-    ]
+#----- the probed video stream by its index;  a probe stored without one falls back to the first video stream.
+def _map_args(video, selection):
+    index = video.get("index")
+    first = "0:%d" % int(index) if index is not None else "0:v:0"
+    return ["-map", first] + selection["maps"] + ["-map", "0:t?", "-map_chapters", "0"]
 
 
-def _tail_args():
-    return ["-c:a", "copy", "-c:s", "copy", "-map_metadata", "0"]
+def _tail_args(selection):
+    return ["-c:a", "copy"] + selection["subtitle_args"] + ["-map_metadata", "0"]
 
 
 def _sdr_ffmpeg_colour_args(primaries):
@@ -379,7 +374,9 @@ def x265_tuning(params, grain):
 
 
 #----- Command builders
-def build_command(decision, src, dst, video, params, crop=None, crf=None):
+def build_command(decision, src, dst, container, params, keep_langs=None, crop=None, crf=None):
+    video = container["video"]
+    selection = media.stream_selection(container, keep_langs)
     if decision.is_passthrough:
         raise ValueError("build_command called on a passthrough decision")
     if not decision.is_bound:
@@ -394,12 +391,17 @@ def build_command(decision, src, dst, video, params, crop=None, crf=None):
     args = [media.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1"]
 
     if decision.encoder in QSV_ENCODERS:
-        node = params.get("render_node") or RENDER_NODE
+        node = params.get("render_node")
+        if not node:
+            raise ValueError("the decision carries no render node for %s" % decision.encoder)
         #----- a later frame whose properties differ goes through the graph built for the first frame.
         args +=["-init_hw_device", "qsv=hw:%s" % node, "-filter_hw_device", "hw", "-reinit_filter", "0"]
 
+    #----- an AVI's packets can lack timestamps, which the copied audio needs.
+    if "avi" in (container.get("format_name") or "").lower().split(","):
+        args += ["-fflags", "+genpts"]
     args += ["-i", str(src)]
-    args += _map_args()
+    args += _map_args(video, selection)
 
     filters = []
     #----- fields are matched on the full stored frame, so the field chain precedes the crop.
@@ -491,7 +493,7 @@ def build_command(decision, src, dst, video, params, crop=None, crf=None):
     else:
         raise ValueError("unknown encoder %r" % decision.encoder)
 
-    args += _tail_args()
+    args += _tail_args(selection)
     args += ["-f", "matroska", str(dst)]
     log.debug("encode argv: %s", " ".join(str(a) for a in args))
     return args

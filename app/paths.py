@@ -97,6 +97,10 @@ class Layout:
     def logs(self):
         return os.path.join(self.config, "logs")
 
+    @property
+    def tls(self):
+        return os.path.join(self.config, "tls")
+
     #----- Write guards
     def is_read_only(self, path):
         for root in self.read_only_roots:
@@ -129,7 +133,7 @@ class Layout:
     def ensure(self):
         for d in self.work_dirs:
             self.guarded_makedirs(d)
-        for d in (self.config, self.logs, self.provider_cache):
+        for d in (self.config, self.logs, self.provider_cache, self.tls):
             self.guarded_makedirs(d)
         for kind, root in self.libraries.items():
             if not os.path.isdir(root):
@@ -296,6 +300,14 @@ class Layout:
     def quarantine_path(self, src):
         base = os.path.basename(os.path.normpath(src))
         return self.unique_path(self.quarantine, base)
+
+    #----- the path relative to import/ is kept under quarantine, so two folders' files cannot collide.
+    def leftover_path(self, source):
+        source = _norm(source)
+        relative = os.path.relpath(source, self.imports)
+        return self.unique_path(
+            os.path.join(self.quarantine, os.path.dirname(relative)), os.path.basename(relative)
+        )
 
     def import_destination(self, source):
         source = _norm(source)

@@ -17,6 +17,7 @@ RUN set -eux; \
         findutils \
         jq \
         ca-certificates \
+        openssl \
         tini \
         su-exec \
         shadow \
@@ -69,6 +70,15 @@ COPY app/ ./app/
 COPY media/procrustes.png ./app/static/procrustes.png
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
+
+#----- Build gate:  the image's openssl must generate and load the certificate the listener falls back to
+RUN set -eux; \
+    gate="$(mktemp -d)"; \
+    if ! python3 -c "import sys; from app import tls; tls.load(*tls.generate(sys.argv[1], ['localhost', '127.0.0.1']))" "${gate}"; then \
+        echo "BUILD GATE FAILED: openssl in this image cannot generate the self-signed certificate the listener falls back to." >&2; \
+        exit 1; \
+    fi; \
+    rm -rf "${gate}"
 
 #----- Binding 443 as a non-root process needs the capability on the resolved binary
 RUN set -eux; \

@@ -31,7 +31,7 @@ fi
 
 #----- Required mounts
 missing=""
-specs="MEDIA_ROOT:${MEDIA_ROOT:-/media} CERT_DIR:${CERT_DIR:-/certs}"
+specs="MEDIA_ROOT:${MEDIA_ROOT:-/media}"
 if [ -n "${MEDIA_ENCODE:-}" ]; then specs="${specs} MEDIA_ENCODE:${MEDIA_ENCODE}"; fi
 if [ -n "${MEDIA_CONFIG:-}" ]; then specs="${specs} MEDIA_CONFIG:${MEDIA_CONFIG}"; fi
 for spec in ${specs}; do

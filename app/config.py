@@ -1,5 +1,7 @@
 import os
 
+from . import tls
+
 
 class ConfigError(RuntimeError):
     pass
@@ -42,8 +44,6 @@ def _bool(name, default=False):
         return default
     return v.strip().lower() in ("1", "true", "yes", "on")
 
-
-VALID_CODECS = ("hevc", "av1")
 
 CPU_MAX_PATH = "/sys/fs/cgroup/cpu.max"
 
@@ -108,6 +108,10 @@ class Config:
         self.cert_dir = _str("CERT_DIR", "/certs")
         self.tls_cert_file = _str("TLS_CERT_FILE", "fullchain.pem")
         self.tls_key_file = _str("TLS_KEY_FILE", "privkey.pem")
+        try:
+            self.tls_hostnames = tls.parse_hostnames(_str("TLS_HOSTNAMES", "localhost,127.0.0.1"))
+        except ValueError as exc:
+            raise ConfigError("TLS_HOSTNAMES: %s" % exc)
 
         self.puid = _int("PUID", -1)
         self.pgid = _int("PGID", -1)
@@ -179,6 +183,7 @@ class Config:
             "CERT_DIR": self.cert_dir,
             "TLS_CERT_FILE": self.tls_cert_file,
             "TLS_KEY_FILE": self.tls_key_file,
+            "TLS_HOSTNAMES": ",".join(self.tls_hostnames),
             "PUID": self.puid,
             "PGID": self.pgid,
             "RENDER_GID": self.render_gid,

@@ -11,7 +11,7 @@ from . import gpu as gpumod
 from . import locks
 from . import provider as providermod
 from . import VERSION
-from . import settings as settingsmod, state, webui
+from . import settings as settingsmod, state, tls as tlsmod, webui
 from .config import Config, ConfigError
 from .orchestrator import Orchestrator
 from .paths import Layout, LayoutError
@@ -134,11 +134,15 @@ def main():
     gpu_status = gpumod.probe(cfg)
 
     try:
-        webui.build_ssl_context(cfg)
-    except webui.TLSError as exc:
+        cert, key, source = tlsmod.resolve(cfg, layout.tls)
+        tlsmod.load(cert, key)
+    except tlsmod.TLSError as exc:
         log.error("%s", exc)
         log.error("the web UI serves HTTPS only and never falls back to plain HTTP")
         return 2
+    if source == tlsmod.SELF_SIGNED:
+        log.warning("no certificate is mounted, serving the self-signed pair in %s", layout.tls)
+        log.warning("self-signed certificate: %s", tlsmod.describe(cert))
 
     if cfg.dry_run:
         log.warning("DRY_RUN is set, no file will be moved, encoded or quarantined")
@@ -146,8 +150,8 @@ def main():
     #----- Settings live in the store, so they load after it and before anything that reads them.
     store = state.Store(layout.state_db)
     settings = settingsmod.Settings(store)
-    for line in settings.banner().splitlines():
-        log.info("setting %s", line)
+    for stored, line in settings.banner():
+        log.log(logging.INFO if stored else logging.DEBUG, "setting %s", line)
     threads, source = settings.threads()
     log.debug(
         "setting encoder threads %d from %s, %d per job at cpu_slots=%d",
@@ -167,7 +171,7 @@ def main():
     provider = providermod.Provider(client, roots=(layout.imports, layout.held), settings=settings)
 
     orchestrator = Orchestrator(cfg, layout, store, gpu_status, settings, provider=provider)
-    ui = webui.WebUI(cfg, orchestrator, store, settings, auth, log_path=log_path)
+    ui = webui.WebUI(cfg, orchestrator, store, settings, auth, (cert, key), log_path=log_path)
 
     running["orchestrator"] = orchestrator
     running["ui"] = ui

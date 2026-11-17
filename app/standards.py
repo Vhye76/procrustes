@@ -13,7 +13,7 @@ TV_MIN_RUNTIME_S = 15 * 60
 
 LETTERBOX_MAX_BARS_PX = 20
 
-KEEP_LANGS = ("eng", "en", "und")
+KEEP_LANGS = probemod.KEEP_LANGS
 
 PAL_HEIGHTS = (576, 288)
 PAL_RATE_TOLERANCE = 0.01
@@ -138,10 +138,10 @@ def values(container, kind, path=None, profile=None, crop=None, tag_structure=No
     return out
 
 
-def screen(container, kind, path=None, crop=None, profile=None):
+def screen(container, kind, path=None, profile=None):
     warnings = []
     profile = profile or {}
-    log.debug("screening as %s, crop=%s, path=%s", kind, crop, path)
+    log.debug("screening as %s, path=%s", kind, path)
 
     video = container.get("video") or {}
     audio = container.get("audio") or []
@@ -149,11 +149,11 @@ def screen(container, kind, path=None, crop=None, profile=None):
     if kind not in ("movie", "tv"):
         problems.append("unknown kind %r" % kind)
 
-    found = values(container, kind, path=path, profile=profile, crop=crop)
+    found = values(container, kind, path=path, profile=profile)
     #----- no crop here, so the letterbox rule has no figure and fires in the report only.
     problems += [b["reason"] for b in rules.evaluate(found, kind, profile, gating_only=True)]
 
-    if not crop and is_letterbox_candidate(video):
+    if is_letterbox_candidate(video):
         warnings.append(
             "display aspect %.3f can hide baked-in bars, cropdetect required"
             % float(video.get("display_aspect") or 0)

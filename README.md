@@ -7,7 +7,8 @@ Most simply:  Drop a title into 'import/', collect it from 'complete/'.  As of t
 ## The chain
 
 ```
-import/ -> probe -> standards -> identify ->  compare -> remux -> tag -> readiness -> encode -> verify -> complete/
+import/ -> probe -> standards -> identify -> compare -> route -+-> stage -> flags -> tag -> readiness -+-> verify -> complete/
+                                                               +-> encode ----------------------------+
 ```
 
 Nothing is ever deleted.  Sources are retired to 'complete/.quarantine' after the title completes.  A folder under 'import/' that is left empty by that move is removed, so a title dropped in as a whole folder does not leave its shell behind.
@@ -22,13 +23,13 @@ Every title carries a stage, shown in the Stage column of the dashboard.  These 
 | IDENTIFIED | identified | Provider IDs resolved and verified.  The canonical name is settled from here on. |
 | COMPARED | compared | Checked against whatever 'complete/' and the library already hold, in that order.  Also the value recorded when there is no incumbent in either, and when the incumbent could not be read.  A second arrival of a title still in the pipeline holds here naming the first, with its own table against the incumbent and a second against the first arrival. |
 | ROUTED | waiting for encoder | The encoder is chosen and the title waits for its pool, CPU, GPU or passthrough, which takes titles in queue order.  Assessment is done;  everything from here runs on the pool's thread when one is free. |
-| STAGED | staged | The source is copied into the encode work area. |
-| REMUXED | remuxed | Converted to Matroska if needed, a text subtitle becoming SRT and a bitmap one copied as it is, non-English tracks dropped, track flags corrected:  one default audio track, no default on a non-forced subtitle, and exactly one default among forced subtitle tracks when any exists.  A kept-language subtitle named forced without the flag, such as 'English-FORCED-PGS', is flagged forced;  a forced flag is never cleared. |
-| TAGGED | tagged | Matroska tag block and segment title written. |
-| READY | ready | Passed the readiness gate, or was forced past it, and is queued for an encoder slot. |
-| ENCODING | encoding | An encoder is running.  Frames done of the total and the estimated time remaining appear beside it;  the count comes from the encoder itself, so a sparse subtitle track cannot make a running encode look stuck. |
-| ENCODED | encoded | The encoder finished, or the router chose passthrough and no re-encode was needed. |
-| VERIFIED | verified | Duration, packet count, track statistics, tag structure, HDR declarations and the subtitle set checked on the finished file, every failure collected before it holds. |
+| STAGED | staged | Passthrough titles only.  The title's one write into the encode work area, read straight from 'import/':  a copy when nothing needs changing, a language strip when the file carries non-English tracks, or a conversion to Matroska that drops them as it goes, a text subtitle becoming SRT and a bitmap one copied as it is. |
+| REMUXED | remuxed | Passthrough titles only.  Track flags corrected and the HDR declaration repaired from the bitstream:  one default audio track, no default on a non-forced subtitle, and exactly one default among forced subtitle tracks when any exists.  A kept-language subtitle named forced without the flag, such as 'English-FORCED-PGS', is flagged forced;  a forced flag is never cleared. |
+| TAGGED | tagged | Passthrough titles only.  Matroska tag block, segment title and track statistics written in one pass. |
+| READY | ready | Passthrough titles only.  Passed the readiness gate, or was forced past it. |
+| ENCODING | encoding | Encode titles only, and their first stage after routing.  An encoder is running straight from the source in 'import/', dropping non-English tracks and converting the container in the same pass, so the encoded output is the only file written.  Frames done of the total and the estimated time remaining appear beside it;  the count comes from the encoder itself, so a sparse subtitle track cannot make a running encode look stuck. |
+| ENCODED | encoded | The encoder finished and its output carries its flags, tag block and statistics, or the router chose passthrough and no re-encode was needed. |
+| VERIFIED | verified | Duration, packet count, chapter count, track statistics, tag structure, HDR declarations and the subtitle set checked on the finished file, every failure collected before it holds. |
 | PUBLISHED | ready to promote | **The file is in 'complete/' and is yours to collect.**  This is the end of the pipeline as far as you are concerned.  Move the file out of 'complete/' and the title leaves this column on the next poll:  its record is closed if nothing of it remains, or counted under quarantined files while its retired source is still in '.quarantine'. |
 | CLEANUP | ready to promote | Housekeeping after publishing:  the source is retired to quarantine, the folder it leaves empty under 'import/' is removed, and the work area is wiped.  It touches nothing you collect, so it reads the same as PUBLISHED. |
 
@@ -51,9 +52,12 @@ app/            the pipeline: one module per concern
   paths.py        mount contract, write guards, atomic publish
   locks.py        single-instance lock
   orchestrator.py the state machine, the assessment workers, the encoder pools and the queue order
+  incumbent.py    finding the incumbent in complete/ and in the library
+  repair.py       library repair copies into import/
   encode.py       the encoder router and command builders
   gpu.py          the runtime GPU probe
-  media.py        remux, language strip, flag repair, cropdetect, grain probe
+  runner.py       the one subprocess runner and the tracked encode
+  media.py        container conversion, language strip, flag repair, cropdetect, grain and field probes
   tags.py         Matroska tag hierarchy and the readiness gate
   probe.py        one ffprobe pass, the attribute set everything else consumes
   standards.py    the minimum-standards gate, the rules applied to an arrival
@@ -65,13 +69,14 @@ app/            the pipeline: one module per concern
   provider.py     TMDb lookups
   state.py        SQLite store, one row per title, carrying the queue order
   webui.py        JSON API, the session gate and the pages
+  tls.py          the supplied certificate, or the self-signed one generated in its absence
   auth.py         passwords, TOTP, sessions, the lockout and the account rules
   settings.py     the settings registry
   audit.py        the background library sweep
   check_names.py  the third source check
-  static/         the dashboard, the report, the settings pages and the login form
+  static/         the dashboard, the report, the settings pages and the login form, with the script and stylesheet the signed-in pages share
   data/           FileBot's release-group and media-source lists, CC0, vendored
-Dockerfile      alpine:latest plus ffmpeg, mkvtoolnix and the Intel media stack
+Dockerfile      alpine:latest plus ffmpeg, mkvtoolnix, openssl and the Intel media stack
 entrypoint.sh   drops to PUID/PGID, joins RENDER_GID for /dev/dri, takes ownership of the writable mount points
 media/          the container icon and dashboard favicon, a placeholder
 ```
@@ -87,13 +92,15 @@ The pipeline is import, then encode, then complete.  One mount is required and e
 | /config | MEDIA_CONFIG | rw | no | state.db, instance lock, provider cache, logs |
 | /library/movies | LIBRARY_MOVIES | ro | no | incumbent comparison |
 | /library/tv | LIBRARY_TV | ro | no | incumbent comparison |
-| /certs | CERT_DIR | ro | yes | TLS certificate and key |
+| /certs | CERT_DIR | ro | no | a supplied TLS certificate and key;  without it the container generates a self-signed pair |
 
 Quarantine is not a mount.  Retired sources and rejected files go to '/media/complete/.quarantine'.
 
+Only video files are processed:  '.mkv', '.mp4', '.m4v', '.avi', '.ts', '.m2ts', '.mov' and '.wmv'.  Every other file that lands in 'import/', an '.nfo', an external subtitle, artwork, goes to '.quarantine' as soon as it has stopped changing, at the same path it had under 'import/', and the folder it leaves empty is removed.  Nothing is deleted, and nothing muxes an external subtitle in.  A file ending in '.part' or beginning with a dot is left alone, so a transfer that is still running should use one of those names;  a partial download left quiet under any other name is quarantined as it stands.
+
 Without a library mount the incumbent comparison is skipped and every title is treated as new, which is logged at startup and shown in the UI.  A missing root is a startup error naming the variable.
 
-The whole per-title work area lives on the encode mount, not just the encode.  A title is copied in once, then remuxed, tagged, encoded and verified there, and the finished file is moved out once.  That is two crossings of the slow filesystem in exchange for keeping three or four full-file rewrites on fast storage.  Startup compares the filesystem of the encode and complete mounts and warns when they match, so a fast disk that silently landed on the same filesystem is visible rather than mysterious.
+Every file the pipeline writes for a title is written on the encode mount, and written there once.  A passthrough title takes one copy, one language strip or one container conversion, each read straight from 'import/';  an encode title takes the encoder's output and nothing else, because the encoder reads the source where it lies and drops the non-English tracks and converts the container as it encodes.  Everything after that write is a header edit or a read, and the finished file is moved out once.  The source in 'import/' is never modified.  Startup compares the filesystem of the encode and complete mounts and warns when they match, so a fast disk that silently landed on the same filesystem is visible rather than mysterious.
 
 ## Naming
 
@@ -133,9 +140,10 @@ The transform runs one way.  A filename can always be derived from a tag;  a tag
 | MEDIA_CONFIG | <root>/config | optional, state.db, lock, cache, logs |
 | LIBRARY_MOVIES | unset | ro movie library |
 | LIBRARY_TV | unset | ro tv library |
-| CERT_DIR | /certs | ro, holds the TLS certificate and key |
+| CERT_DIR | /certs | optional ro mount holding a supplied TLS certificate and key |
 | TLS_CERT_FILE | fullchain.pem | certificate name within CERT_DIR |
 | TLS_KEY_FILE | privkey.pem | private key name within CERT_DIR |
+| TLS_HOSTNAMES | localhost,127.0.0.1 | comma-separated host names and addresses the generated certificate is issued for;  unused when a certificate is mounted |
 | PUID / PGID | required | identity the supervisor drops to;  enforced by 'entrypoint.sh', which refuses to start without both |
 | RENDER_GID | unset | supplementary group for /dev/dri, GPU off if unset |
 | RENDER_NODE | /dev/dri/renderD128 | render node the GPU probe and QSV encoder use |
@@ -170,7 +178,7 @@ stat -c %g /dev/dri/renderD128
 
 ## Settings
 
-Everything that is not a deployment detail is a setting:  stored in a 'settings' table in 'state.db', edited on the Application Settings page under the menu at the top right of the dashboard (the Access group on the User Settings page, and the Media standards group on the Media Standards page, instead), read by the pipeline at the point of use, and echoed into the log at startup with a mark on every stored value.  A setting nobody has changed is its default, and the defaults are the standards this pipeline was built on, so a fresh 'state.db' runs exactly as the reference configuration does.
+Everything that is not a deployment detail is a setting:  stored in a 'settings' table in 'state.db', edited on the Application Settings page under the menu at the top right of the dashboard (the Access group on the User Settings page, and the Media standards group on the Media Standards page, instead), read by the pipeline at the point of use, and echoed into the log at startup, a stored value at 'info' with a mark and a default at 'debug'.  A setting nobody has changed is its default, and the defaults are the standards this pipeline was built on, so a fresh 'state.db' runs exactly as the reference configuration does.
 
 Every setting under Encoding except the passthrough codec list and the Dolby Vision VBV figure has one value for movies and one for television, and so do the grain threshold and the display and runtime floors.  The rest are global.
 
@@ -279,7 +287,7 @@ SD is the resolution class below 720p on the Media Standards page:  a display wi
 
 Passthrough means no video re-encode.  It does not mean no processing.  A passthrough title is still remuxed to Matroska, language stripped, flag corrected, tagged and given track statistics.  An SD AVI rip arriving in 'complete/' still as an .avi would be a bug.
 
-Grain is detected automatically, by encoding a 20 second sample twice, once clean and once through a light denoise, and comparing the two sizes.  The ratio is logged for every title so a bad threshold is visible rather than silent.  An 'encode.job' sidecar overrides it.  It is read from the directory holding the source rather than from a per-title path, so one file governs every source alongside it:  convenient for a season, surprising for a mixed drop.
+Grain is detected automatically, by encoding a 20 second sample twice, once clean and once through a light denoise, and comparing the two sizes.  The ratio is logged for every title so a bad threshold is visible rather than silent.  An 'encode.job' sidecar overrides it.  It is read from the directory holding the source rather than from a per-title path, so one file governs every source alongside it:  convenient for a season, surprising for a mixed drop.  Its values are stored on each title when the title is detected, and again whenever the file is beside the source at routing, so they hold across every hold, retry and force.  The file itself stays while its folder holds a video and goes to '.quarantine' with the other non-video files once it does not.
 
 ```
 film=1                  force the grain path, film=0 forces the clean path
@@ -352,13 +360,13 @@ There is no offline mode, and this is the one that reads as a hang.  A container
 
 A title that cannot be identified holds, and nothing carries it past identification without an identity:  Retry and Force through are not offered.  Its detail shows the best match, the complete identity the pipeline thinks it is, or every one when several tie, which can be none at all, and a form to enter the identity by hand, with one button, Identify and Retry, which pins the identity and requeues the title with every later gate still in force, so a title already in 'complete/' or the library is compared against it.  A movie entered by hand needs a title and a year, a show its name, year, season, episode and episode title;  the ids are optional, nothing is read from the file name, and the names drop what was not entered:  'Title (2006)/Title (2006).mkv', or 'Title (2006) [tmdbid-123]/Title (2006).mkv' with a TMDB id.
 
-Cover art is a by-product of the same lookup.  The poster is the TMDb record's own artwork, read from the record the identification already fetched.  Posters are cached under 'config/cache/posters' and served from '/api/poster/<hash>', keyed on the artwork URL rather than the title so a long browser cache header stays honest across a store wipe, and the browser never contacts an image CDN and the dashboard renders on a LAN with no internet once a poster is cached.  A fetch that fails serves 404 and the tile falls back to text;  artwork is never allowed to become a failure the pipeline notices.
+Cover art is a by-product of the same lookup.  The poster is the TMDb record's own artwork at 342 pixels wide, read from the record the identification already fetched.  Posters are cached under 'config/cache/posters' and served from '/api/poster/<hash>', keyed on the artwork URL rather than the title so a long browser cache header stays honest across a store wipe, and the browser never contacts an image CDN and the dashboard renders on a LAN with no internet once a poster is cached.  A fetch that fails serves 404 and the tile falls back to text;  artwork is never allowed to become a failure the pipeline notices.
 
 ## Library audit and the Library Quality Report
 
 A background sweep over the mounted libraries, measuring every file and checking it for every deviation the passthrough path already corrects:  a container that is not Matroska, foreign tracks, wrong default flags including a forced subtitle track with no default, a subtitle track named forced without the forced flag, a missing or flattened tag block, a folder or file name that differs from what the tag block would produce, a path component that breaks a naming rule, a wrong segment title, missing statistics, and an HDR declaration short of the bitstream.  The names are built from the tag block by the same functions the publish step uses, so a folder that predates the current transform, a show folder carrying the wrong ids, an unpadded season folder and a mis-numbered file all break the names rule;  a tag that is itself wrong, with names that agree with it, is not, because the audit never consults a provider.  Resolution, bit depth, codec and letterbox are never repairable;  they are measured, and judged against the Minimum Standards in the report.  One row is a listing rather than a defect:  a single-numbered episode with no next episode beside it and a video duration at least 'range_duration_ratio' times its season's median is reported as two episodes in one file, with the range name the pipeline would give it, and carries no Import action.
 
-It is throttled at AUDIT_INTERVAL seconds per file and skips files whose size and modification time it has already seen and whose stored measurement is complete, so a first pass over a few thousand files takes a couple of hours and a repeat pass takes seconds.  A file on a 16:9 or 4:3 frame also gets a cropdetect pass for its baked-in bars.  A change to the rules needs no rescan, because the report applies them when it is loaded;  a change to what the audit checks does, and 'Rescan Entire Library' on the report wipes every stored result and runs a first pass again.  'Scan for New Content' starts a pass at once, which assesses new and changed files and forgets removed ones.  It never starts when no library is mounted.
+It is throttled at AUDIT_INTERVAL seconds per file and skips files whose size and modification time it has already seen and whose stored measurement is complete, so a first pass over a few thousand files takes a couple of hours and a repeat pass takes seconds.  A file on a 16:9 or 4:3 frame also gets a cropdetect pass for its baked-in bars.  A change to the rules needs no rescan, because the report applies them when it is loaded, and the count of findings on the dashboard is the same judgment:  the number of files breaking a rule that is not ignored, under the settings as they stand;  a change to what the audit checks does, and 'Rescan Entire Library' on the report wipes every stored result and runs a first pass again.  'Scan for New Content' starts a pass at once, which assesses new and changed files and forgets removed ones.  It never starts when no library is mounted.
 
 The Library Quality Report is its own page, from the 'Library Quality Report' button in the dashboard's lower-right corner.  One row per library file, titled from its tag block, then every measured attribute:  the comparison gates' attributes in gate order, the video bitrate with its codec-weighted figure, bits per pixel, resolution class and floor, runtime and size, the repair checks, and the rest of what the comparison measures.  Every column sorts on a click of its heading and filters from the row beneath it:  less than, greater than or equal to on a number, contains on text, yes or no on a flag, and the toolbar filters by severity.  The table scrolls both ways with its headings and the title column held in place.  A row that breaks a repairable rule is red and one that breaks only a standard is yellow, with the cells that broke a rule marked in the same colour;  hovering the broken-rules column lists why.  Clicking a row opens the audit's check table beneath it, with the Import action on a red row.
 
@@ -374,9 +382,9 @@ Stopping the container terminates a running encode and leaves its title where it
 
 ## Web UI
 
-HTTPS only, on WEB_PORT, which defaults to 443.  There is no HTTP listener and no redirect.  The certificate and key come from the '/certs' mount and are never generated:  if they are missing or unreadable the container logs the reason and exits rather than starting without TLS.  A connection that does not complete its TLS handshake within 10 seconds is dropped, and an idle one after 60.  A request that fails inside the server answers 500 with a JSON error and the traceback in the log, and a POST body over 1 MiB answers 413.
+HTTPS only, on WEB_PORT, which defaults to 443.  There is no HTTP listener and no redirect.  A certificate and key mounted at '/certs' are used as supplied;  if one of the two is missing or the pair does not load, the container logs the reason and exits rather than starting without TLS.  With nothing mounted the container generates a self-signed pair under 'config/tls/', issued for the names in TLS_HOSTNAMES and valid for 397 days, logs its SHA-256 fingerprint at startup, and regenerates it at a start within 30 days of its expiry or when TLS_HOSTNAMES changes.  A connection that does not complete its TLS handshake within 10 seconds is dropped, and an idle one after 60.  A request that fails inside the server answers 500 with a JSON error and the traceback in the log, and a POST body over 1 MiB answers 413.
 
-A login in front of everything.  The first visit to a fresh store asks 'Require Authentication?'.  No opens the dashboard and the API to anyone who can reach the port, marked by an 'AUTH OFF' pill in the header and a warning at startup;  Yes takes a username and an authentication method and creates the first account.  Three methods per user:  password only, OTP only (a Google Authenticator or any RFC 6238 app, enrolled from a QR code or the secret typed by hand), or MFA with both.  Passwords are argon2id;  a code is accepted once;  five failures in fifteen minutes lock the username and the address for the rest of the window.  The switch, the session lifetime, the login mode, the password, the authenticator and the user list are all on the User Settings page under the menu.  Without a session every '/api/' route but the four below answers 401 and every page shows the login form;  the session cookie is Secure, HttpOnly and SameSite=Strict.
+A login in front of everything.  The first visit to a fresh store asks 'Require Authentication?'.  No opens the dashboard and the API to anyone who can reach the port, marked by an 'AUTH OFF' pill in the header and a warning at startup;  Yes takes a username and an authentication method and creates the first account.  Three methods per user:  password only, OTP only (a Google Authenticator or any RFC 6238 app, enrolled from a QR code or the secret typed by hand), or MFA with both.  Passwords are argon2id;  a code is accepted once;  five failures in fifteen minutes lock the username and the address for the rest of the window.  The switch, the session lifetime, the login mode, the password, the authenticator and the user list are all on the User Settings page under the menu.  Without a session every '/api/' route but the five marked open below answers 401 and every page shows the login form;  the favicon and the two shared page assets are served to anyone;  the session cookie is Secure, HttpOnly and SameSite=Strict.
 
 ```
 GET  /                            dashboard, or the login form without a session
@@ -384,12 +392,15 @@ GET  /settings                    Application Settings, likewise
 GET  /standards                   Media Standards, likewise
 GET  /report                      the Library Quality Report, likewise
 GET  /account                     User Settings, likewise
-GET  /api/health                  {ok, version}, the only status readable without a session;  the Docker healthcheck
-GET  /api/login                   {enabled, setup}:  whether authentication is on and whether the first account is still to be created
-POST /api/setup                   first run only:  {"require": false} switches authentication off;
+GET  /favicon.ico                 the icon, served to anyone
+GET  /static/common.js            the script the signed-in pages share, served to anyone
+GET  /static/common.css           the stylesheet the signed-in pages share, served to anyone
+GET  /api/health                  open:  {ok, version}, the only status readable without a session;  the Docker healthcheck
+GET  /api/login                   open:  {enabled, setup}, whether authentication is on and whether the first account is still to be created
+POST /api/setup                   open, first run only:  {"require": false} switches authentication off;
                                   {"require": true, username, mode, password, secret, code} creates the first account and signs in
-POST /api/setup/totp              first run only:  {username} returns {secret, uri, qr} for the enrolment
-POST /api/login                   {username, password, code};  401 on any failure, 429 with Retry-After when locked out
+POST /api/setup/totp              open, first run only:  {username} returns {secret, uri, qr} for the enrolment
+POST /api/login                   open:  {username, password, code};  401 on any failure, 429 with Retry-After when locked out
 POST /api/logout                  ends the session
 GET  /api/account                 {enabled, username, mode, has_password, totp_enrolled, totp_pending, modes, users}
 POST /api/account/auth            {enabled, password | code};  the only writer of auth_enabled, a factor needed to turn it off
@@ -406,7 +417,8 @@ GET  /api/status                  version, config, GPU state, encode space, stag
                                   on and who is signed in, and for every running encode its frame,
                                   total_frames, fps and eta_s, and free space per mounted library
 GET  /api/titles                  up to 1000 titles, newest updated_at first, each with its queue_position,
-                                  processing_position, locked and slot
+                                  processing_position, locked and slot;  light rows, without the probe, the
+                                  comparison tables, the candidates and the output probe
 POST /api/queue                   {"order": [{"id": n} | {"show": name}, ...]}, the whole unlocked queue in the
                                   order wanted;  400 when it omits a queued title, repeats one, or names
                                   one a worker is on
@@ -420,7 +432,9 @@ GET  /api/report                  sweep status, the rules, the columns and one r
                                   values, broken rules, severity, check table and import state
 POST /api/audit                   scan for new content now;  {"rescan": true} wipes every stored result first
 POST /api/audit/<id>/import       copy that file into import/ for repair, in the background
-POST /api/held/<id>/decision      {"action": "retry" | "override" | "discard" | "forget"}
+POST /api/held/<id>/decision      {"action": "retry" | "keep" | "override" | "discard" | "forget" | "identify"};
+                                  identify takes {match, tmdb, imdb | tvdb, year} for a best match, or
+                                  {name, year} and for television {season, episode, episode_title} for a manual identity
 ```
 
 The header on every page carries two groups of pills.  Left, after the page name:  the output codec per kind, the GPU state, free space in the encode area, whether a library is mounted, and free space on the movie library and the TV library, each shown only while that library is mounted.  Right, beside the menu button:  DRY RUN while DRY_RUN is set, NO TMDB KEY on the dashboard while no key is saved, in red and linking to the key field at the top of Application Settings, and AUTH OFF while authentication is off.  A size on a page is whole GB, rounded down.  The menu behind the hamburger carries Application Settings, User Settings, Media Standards and Sign out;  each page's menu links the others.
@@ -455,7 +469,7 @@ That is the whole of local validation.  The second needs 'argon2-cffi' and 'qrco
 docker build -t procrustes:local .
 ```
 
-The image build fails if ffmpeg lacks libx265, libsvtav1, av1_qsv or hevc_qsv, if its libx265 wrapper has no '-dolbyvision' option, or if 'argon2' or 'qrcode' does not import.  Those checks are deliberate:  they stop the image shipping while claiming encoders or capabilities it does not have.  If one ever fails, change where ffmpeg comes from rather than deleting the check.  The escalation order is av1_vaapi, then a pinned ffmpeg from Alpine's edge community repository.
+The image build fails if ffmpeg lacks libx265, libsvtav1, av1_qsv or hevc_qsv, if its libx265 wrapper has no '-dolbyvision' option, if 'argon2' or 'qrcode' does not import, or if the image's openssl cannot generate and load the self-signed certificate the listener falls back to.  Those checks are deliberate:  they stop the image shipping while claiming encoders or capabilities it does not have.  If one ever fails, change where ffmpeg comes from rather than deleting the check.  The escalation order is av1_vaapi, then a pinned ffmpeg from Alpine's edge community repository.
 
 The image is the latest Alpine, everything from Alpine's own repositories, including the two Python modules the login uses, 'py3-argon2-cffi' and 'py3-qrcode';  the build gate asserts both import.  Those two are the only third-party Python code in the image, and the CI validate job installs the same two from PyPI so 'import app.main' runs on a bare runner.  The image is tagged with the version in 'app/__init__.py' on the first build of that version.
 
@@ -467,7 +481,6 @@ Run it against a throwaway tree first:
 docker run --rm -e PUID=1000 -e PGID=1000 -e DRY_RUN=1 \
   -e LOG_LEVEL=info \
   -v /tmp/testtree:/media \
-  -v /srv/certs:/certs:ro \
   -p 443:443 procrustes:local
 ```
 
@@ -477,7 +490,7 @@ DRY_RUN logs every intended move, encode and quarantine and performs none of the
 
 ## Deploying
 
-Copy '.env.example' to '.env', fill in the host paths, the certificate directory and RENDER_GID, then:
+Copy '.env.example' to '.env', fill in the host paths and RENDER_GID, and to supply a certificate uncomment CERT_PATH there and the '/certs' line in 'docker-compose.yml', then:
 
 ```
 docker compose up -d
@@ -489,7 +502,7 @@ CI builds and publishes the image on every push to main, and on a manual run fro
 
 The version is defined once in 'app/__init__.py' and consumed by the provider User-Agent, the startup log, '/api/status' and the image tag.
 
-'x.0.0' is a release, '0.x.0' is a minor update or bug fix, and '0.0.x' is a pre-release.  The repository carries no git tags;  the version on the image and its label is the record.  The version tag goes on the first build of a version;  a later build on the same version moves 'latest' and leaves the version tag where it is.
+'x.0.0' is a release, '0.x.0' is the implementation of new features, and '0.0.x' is a bug fix.  Before 1.0.0 the store has no upgrade path:  a 'state.db' written by an earlier build is removed, not carried forward.  The repository carries no git tags;  the version on the image and its label is the record.  The version tag goes on the first build of a version;  a later build on the same version moves 'latest' and leaves the version tag where it is.
 
 ## Licence
 

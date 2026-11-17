@@ -6,14 +6,15 @@ import threading
 import time
 import uuid
 
-from . import VERSION, audit, compare, encode, episodes, media, paths, probe as probemod
-from . import provider as providermod, standards, state, tags, titles
+from . import VERSION, audit, compare, encode, episodes, incumbent, media, paths, probe as probemod
+from . import provider as providermod, repair, runner, standards, state, tags, titles
 from .settings import POOL_KEYS
 
 log = logging.getLogger("orchestrator")
 
 VIDEO_EXTENSIONS = probemod.VIDEO_EXTENSIONS
 JOB_SIDECAR = "encode.job"
+IDLE_WAIT = 15
 
 
 #----- Per-title overrides
@@ -138,7 +139,7 @@ class Stopped(RuntimeError):
 
 
 class Orchestrator:
-    def __init__(self, cfg, layout, store, gpu_status, settings, provider=None):
+    def __init__(self, cfg, layout, store, gpu_status, settings, provider):
         self.cfg = cfg
         self.settings = settings
         self.layout = layout
@@ -152,7 +153,6 @@ class Orchestrator:
         self._reserved = {}
         self._jobs_lock = threading.Lock()
         self._reclaimed_at = 0.0
-        self.workers = []
         self._workers_lock = threading.Lock()
         self._grain_lock = threading.Semaphore(1)
         self.stop_event = threading.Event()
@@ -162,12 +162,14 @@ class Orchestrator:
         self._procs = set()
         self._procs_lock = threading.Lock()
         self._progress = {}
-        self._imports = {}
-        self._imports_lock = threading.Lock()
         self._fresh_lookups = set()
         self._ready_seen = None
         self._ready_lock = threading.Lock()
+        self._wake = threading.Condition()
+        self._generation = 0
+        self.repairs = repair.RepairCopies(cfg, layout, store)
         self.auditor = audit.Auditor(cfg, layout, store, self.stop_event, settings=settings)
+        store.on_change(self._notify)
 
     #----- Lifecycle
     def start(self):
@@ -175,14 +177,25 @@ class Orchestrator:
         self._reclaimed_at = time.time()
         self.requeue_resumable()
         self._ensure_workers()
-        t = threading.Thread(target=self._watch, name="watcher", daemon=True)
-        t.start()
-        self.workers.append(t)
+        threading.Thread(target=self._watch, name="watcher", daemon=True).start()
         self.auditor.start()
 
     def stop(self):
         self.stop_event.set()
+        self._notify()
         self.terminate_encodes()
+
+    #----- Waking idle workers
+    def _notify(self):
+        with self._wake:
+            self._generation += 1
+            self._wake.notify_all()
+
+    #----- 'seen' is the generation read before the pick, so a change between a failed pick and this wait is not missed.
+    def _idle(self, seen):
+        with self._wake:
+            if self._generation == seen and not self.stop_event.is_set():
+                self._wake.wait(timeout=IDLE_WAIT)
 
     #----- Worker lifecycle
     def _ensure_workers(self):
@@ -215,6 +228,8 @@ class Orchestrator:
 
     def apply_settings(self, changed):
         keys = {key.split(".")[0] for key, _old, _new in changed}
+        self.auditor.settings_changed()
+        self._notify()
         if keys & set(POOL_KEYS):
             self.pools.retarget(self.settings)
             self._ensure_workers()
@@ -530,15 +545,20 @@ class Orchestrator:
         self._close_collected()
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            #----- the sidecar stays while its folder holds a video or a copy still arriving.
+            awaited = any(f.lower().endswith(VIDEO_EXTENSIONS + (".part",)) for f in filenames)
             for name in sorted(filenames):
-                if not name.lower().endswith(VIDEO_EXTENSIONS):
-                    continue
                 if name.startswith(".") or name.endswith(".part"):
+                    continue
+                if name == JOB_SIDECAR and awaited:
                     continue
                 path = os.path.join(dirpath, name)
                 if not self._stable(path):
                     continue
-                existing = self.store.by_source(path)
+                if not name.lower().endswith(VIDEO_EXTENSIONS):
+                    self._quarantine_leftover(path)
+                    continue
+                existing = self.store.source_state(path)
                 if existing:
                     if not state.in_pipeline(existing["stage"]):
                         log.info(
@@ -547,6 +567,7 @@ class Orchestrator:
                         )
                         self.store.reset_for_reimport(existing["id"])
                         self.store.link_import(existing["id"], path)
+                        self._override(existing["id"], path)
                     elif state.is_complete(existing["stage"]):
                         #----- once per path, not once per poll.
                         if path not in self._blocked_paths:
@@ -564,6 +585,33 @@ class Orchestrator:
                 title_id = self.store.upsert_source(path)
                 log.info("title %s detected %s", title_id, path)
                 self.store.link_import(title_id, path)
+                self._override(title_id, path)
+
+    #----- Non-video files and the sidecar
+    def _quarantine_leftover(self, path):
+        if self.cfg.dry_run:
+            if path not in self._blocked_paths:
+                self._blocked_paths.add(path)
+                log.info("DRY RUN would move the non-video file %s to quarantine", path)
+            return
+        try:
+            destination = self.layout.leftover_path(path)
+            self.layout.move_file(path, destination)
+        except OSError as exc:
+            log.warning("non-video file %s could not be moved to quarantine: %s", path, exc)
+            return
+        self._seen_sizes.pop(path, None)
+        self.layout.prune_empty_folders(path, self.layout.imports)
+        log.info("non-video file %s moved to quarantine as %s", path, destination)
+
+    #----- a sidecar beside the source replaces the stored values;  without one the stored values stand.
+    def _override(self, title_id, source):
+        folder = os.path.dirname(source)
+        if os.path.isfile(os.path.join(folder, JOB_SIDECAR)):
+            values = read_sidecar(folder)
+            self.store.update(title_id, override=values)
+            return values
+        return (self.store.get(title_id) or {}).get("override") or {}
 
     #----- Rows whose files have left the pipeline's own areas
     def _close_collected(self):
@@ -571,7 +619,7 @@ class Orchestrator:
         if self.cfg.dry_run:
             return
         for stage in state.COMPLETE:
-            for row in self.store.all(stage=stage):
+            for row in self.store.all(stage=stage, light=True):
                 if not row.get("output_path"):
                     continue
                 present = state.files_present(row)
@@ -590,7 +638,7 @@ class Orchestrator:
                         row["id"], os.path.basename(row["output_path"]),
                     )
                     self.store.forget(row["id"])
-        for row in self.store.all(stage=state.QUARANTINED):
+        for row in self.store.all(stage=state.QUARANTINED, light=True):
             if not row.get("quarantine_path"):
                 continue
             if any(state.files_present(row).values()):
@@ -621,9 +669,10 @@ class Orchestrator:
             if not self.ready():
                 self.stop_event.wait(1)
                 continue
+            seen = self._generation
             title_id = self._claim(ASSESS)
             if title_id is None:
-                self.stop_event.wait(1)
+                self._idle(seen)
                 continue
             try:
                 self._run(title_id, self._assess)
@@ -636,9 +685,10 @@ class Orchestrator:
             if not self.ready():
                 self.stop_event.wait(1)
                 continue
+            seen = self._generation
             title_id = self._claim(pool)
             if title_id is None:
-                self.stop_event.wait(1)
+                self._idle(seen)
                 continue
             self.pools.enter(pool)
             try:
@@ -691,7 +741,7 @@ class Orchestrator:
         try:
             self._halt()
             container = self._probe(title_id, source)
-            kind = self._classify(title_id, source, container)
+            kind = self._classify(title_id, source)
             reasons = self._screen(title_id, source, container, kind)
             self._halt()
             with self._phase(title_id, "identifying"):
@@ -718,7 +768,7 @@ class Orchestrator:
         if row is None:
             return
         job_id = row["job_id"] or uuid.uuid4().hex[:12]
-        #----- held before staging, since the row carries no job id until the copy completes.
+        #----- held before anything is written, since the row carries no job id until then.
         with self._jobs_lock:
             self._jobs.add(job_id)
         try:
@@ -735,17 +785,12 @@ class Orchestrator:
         try:
             profile = self.settings.profile(kind)
             container = row.get("probe") or probemod.probe(source, keep_langs=profile["keep_langs"]).container
+            decision = self._stored_decision(row)
             self._halt()
-            workdir, work = self._stage(title_id, source, job_id, container)
-            self._halt()
-            work = self._remux(title_id, work, source, profile)
-            if not self.cfg.dry_run:
-                container = probemod.probe(work, keep_langs=profile["keep_langs"]).container
-            self._halt()
-            carry = self._tag(title_id, work, identity, kind)
-            self._ready(title_id, work, identity, kind, profile)
-            self._halt()
-            work = self._encode(title_id, work, workdir, container, kind, source, identity, carry, profile)
+            if decision.is_passthrough:
+                work = self._passthrough(title_id, source, job_id, container, kind, identity, profile, decision)
+            else:
+                work = self._encode(title_id, source, job_id, container, kind, identity, profile, decision)
             self._halt()
             self._verify(title_id, work, source, identity, kind, profile)
             self._halt()
@@ -780,11 +825,16 @@ class Orchestrator:
 
     #----- Holding
     def _hold(self, title_id, source, reasons, retry_delay=None):
-        self._move_to_hold(title_id, source)
+        destination = self._move_to_hold(title_id, source)
+        notes = []
+        fields = {}
+        if destination:
+            notes.append("moved to %s" % destination)
+            fields["source_path"] = destination
         if retry_delay is None:
-            self.store.hold(title_id, reasons)
+            self.store.hold(title_id, reasons, notes=notes, **fields)
         else:
-            self.store.hold_for_retry(title_id, reasons, retry_delay)
+            self.store.hold_for_retry(title_id, reasons, retry_delay, notes=notes, **fields)
 
     def _move_to_hold(self, title_id, source):
         if self.cfg.dry_run or not os.path.exists(source):
@@ -795,8 +845,6 @@ class Orchestrator:
         #----- the path relative to import/ is kept, so a retry reads the same folders.
         self.layout.move_file(source, destination)
         self.layout.prune_empty_folders(source, self.layout.imports)
-        self.store.update(title_id, source_path=destination)
-        self.store.record(title_id, state.HELD, "moved to %s" % destination)
         log.info("title %s moved %s to hold", title_id, os.path.basename(source))
         return destination
 
@@ -818,11 +866,11 @@ class Orchestrator:
 
     #----- Stages, in chain order
     def _probe(self, title_id, source):
-        container = probemod.probe(source, keep_langs=self.settings.get("keep_langs")).container
+        container = probemod.probe(source, keep_langs=self.settings.get("keep_langs"), oshash=True).container
         self.store.advance(title_id, state.PROBED, "probed", probe=container)
         return container
 
-    def _classify(self, title_id, source, container):
+    def _classify(self, title_id, source):
         kind = episodes.classify(source)
         self.store.update(title_id, kind=kind)
         return kind
@@ -843,19 +891,15 @@ class Orchestrator:
 
     def _identify(self, title_id, container, kind, source):
         row = self.store.get(title_id)
-        identity = None
-        if self.provider is None:
-            problem = "no provider configured, cannot resolve a provider ID"
-        else:
-            fresh = title_id in self._fresh_lookups
-            identity, problem = self._lookup(title_id, row, container, kind, fresh)
-            self._fresh_lookups.discard(title_id)
-            #----- a hold never rests on a cached answer:  an unresolved title is looked up once more past the cache.
-            if identity is None and not fresh:
-                log.info("title %s did not resolve, looking again bypassing the provider cache", title_id)
-                identity, problem = self._lookup(title_id, row, container, kind, True)
-            if identity is None:
-                self._store_candidates(title_id, kind)
+        fresh = title_id in self._fresh_lookups
+        identity, problem = self._lookup(title_id, row, container, kind, fresh)
+        self._fresh_lookups.discard(title_id)
+        #----- a hold never rests on a cached answer:  an unresolved title is looked up once more past the cache.
+        if identity is None and not fresh:
+            log.info("title %s did not resolve, looking again bypassing the provider cache", title_id)
+            identity, problem = self._lookup(title_id, row, container, kind, True)
+        if identity is None:
+            self._store_candidates(title_id, kind)
         if identity is None:
             self.store.record(title_id, state.IDENTIFIED, problem)
             return None, [_reason(state.IDENTIFIED, problem)]
@@ -984,7 +1028,10 @@ class Orchestrator:
         if identity is None:
             self.store.record(title_id, state.COMPARED, "skipped, no identity resolved")
             return []
-        incumbents, misses = self._find_incumbents(identity, kind, skip=row.get("origin_path"))
+        incumbents, misses = incumbent.find(
+            self.layout.completed, self.layout.libraries.get(kind), identity, kind,
+            skip=row.get("origin_path"),
+        )
         keep_langs = self.settings.get("keep_langs")
         tolerance = self.settings.get("edition_runtime_tolerance_s")
         profile = self.settings.profile(kind)
@@ -999,7 +1046,9 @@ class Orchestrator:
             log.info("title %s %s", title_id, verdicts[0])
         else:
             verdicts.extend(misses)
-            incoming = compare.measure(source, keep_langs=keep_langs, efficiency=efficiency)
+            incoming = compare.measure(
+                source, keep_langs=keep_langs, efficiency=efficiency, container=container,
+            )
         for incumbent_path, route, root_name, other_cut in incumbents:
             where = "%s, %s" % (root_name, route)
             log.info(
@@ -1014,15 +1063,16 @@ class Orchestrator:
             new_crop, old_crop = self._crop_pair(
                 title_id, (source, container), (incumbent_path, incumbent_container), crops
             )
-            incumbent = compare.measure(
-                incumbent_path, crop=old_crop, keep_langs=keep_langs, efficiency=efficiency
+            measured = compare.measure(
+                incumbent_path, crop=old_crop, keep_langs=keep_langs, efficiency=efficiency,
+                container=incumbent_container,
             )
             incoming_attrs = compare.with_crop(incoming, new_crop)
             #----- a claimed edition is checked against the folder's plain file before it can skip the comparison.
             if other_cut and identity.get("edition"):
-                same = compare.same_cut(incoming_attrs, incumbent, tolerance)
+                same = compare.same_cut(incoming_attrs, measured, tolerance)
                 figures = "runtime %s s against %s s" % (
-                    incoming_attrs.get("duration_s"), incumbent.get("duration_s"))
+                    incoming_attrs.get("duration_s"), measured.get("duration_s"))
                 if same:
                     note = (
                         "edition %r read from the name is not a different cut, %s in %s; "
@@ -1046,7 +1096,7 @@ class Orchestrator:
                         % (where, identity["edition"], figures)
                     )
                     continue
-            result = compare.compare(incoming_attrs, incumbent, profile=profile)
+            result = compare.compare(incoming_attrs, measured, profile=profile)
             self.store.update(title_id, comparison=result.as_dict())
             if result.is_loss:
                 raise QuarantineError(
@@ -1071,7 +1121,9 @@ class Orchestrator:
         sibling = self.store.sibling_in_flight(row)
         if sibling is not None:
             if incoming is None:
-                incoming = compare.measure(source, keep_langs=keep_langs, efficiency=efficiency)
+                incoming = compare.measure(
+                    source, keep_langs=keep_langs, efficiency=efficiency, container=container,
+                )
             pair = self._compare_sibling(title_id, source, container, incoming, crops, sibling, kind)
             detail = (
                 "title %s (%s) carries the same identity and is at %s; %s; retry once it has "
@@ -1099,6 +1151,7 @@ class Orchestrator:
             new_crop, old_crop = self._crop_pair(title_id, (source, container), (path, sibling_container), crops)
             measured = compare.measure(
                 path, crop=old_crop, keep_langs=keep_langs, efficiency=profile.get("codec_efficiency"),
+                container=sibling_container,
             )
         except probemod.ProbeError as exc:
             return "the pair could not be measured: %s" % exc
@@ -1112,9 +1165,9 @@ class Orchestrator:
             return "against it this arrival loses, %s" % reason
         return "against it the gates split, %s" % reason
 
-    def _crop_pair(self, title_id, incoming, incumbent, cache):
+    def _crop_pair(self, title_id, incoming, other, cache):
         new_video = incoming[1].get("video") or {}
-        old_video = incumbent[1].get("video") or {}
+        old_video = other[1].get("video") or {}
         if not (
             standards.is_letterbox_candidate(new_video)
             or standards.is_letterbox_candidate(old_video)
@@ -1123,7 +1176,7 @@ class Orchestrator:
             return None, None
         log.info("title %s running cropdetect on both sides for the letterbox gate", title_id)
         pair = []
-        for path, ctr in (incoming, incumbent):
+        for path, ctr in (incoming, other):
             if path in cache:
                 pair.append(cache[path])
                 continue
@@ -1157,160 +1210,9 @@ class Orchestrator:
             )
         return "against %r, %s" % (name, result.reason)
 
-    def _find_incumbents(self, identity, kind, skip=None):
-        #----- complete/ first:  what is waiting to be promoted is the best copy known.
-        found = []
-        misses = []
-        roots = [("complete", self.layout.completed), ("library", self.layout.libraries.get(kind))]
-        for root_name, root in roots:
-            if not root or not os.path.isdir(root):
-                misses.append("no %s %s mounted" % (kind, root_name))
-                continue
-            if kind == "movie":
-                path, route, other_cut = self._find_movie_incumbent(root, identity)
-            else:
-                path, route = self._find_tv_incumbent(root, identity)
-                other_cut = False
-            if path and skip and os.path.realpath(path) == os.path.realpath(skip):
-                log.info("incumbent in %s is the file this title was imported from, comparison skipped", root_name)
-                misses.append("the incumbent in %s, %s, is this title's own origin, imported for repair" % (root_name, route))
-                continue
-            if path:
-                found.append((path, route, root_name, other_cut))
-            else:
-                misses.append("%s: %s" % (root_name, route))
-        return found, misses
-
-    @staticmethod
-    def _folder_ids(name):
-        found = {}
-        for key, pattern in (
-            ("tmdb", titles.TMDBID_IN_NAME),
-            ("imdb", titles.IMDBID_IN_NAME),
-            ("tvdb", titles.TVDBID_IN_NAME),
-        ):
-            match = pattern.search(name)
-            if match:
-                found[key] = match.group(1).lower()
-        return found
-
-    #----- returns (route, conflict);  a differing TMDB id conflicts even when another id agrees.
-    @classmethod
-    def _read_folder_ids(cls, identity, name, keys):
-        folder_ids = cls._folder_ids(name)
-        shared = [key for key in keys if identity.get(key) and folder_ids.get(key)]
-        agreeing = [key for key in shared if str(identity[key]).lower() == folder_ids[key]]
-        if "tmdb" in shared and "tmdb" not in agreeing:
-            return None, True
-        if agreeing:
-            return "%sid-%s" % (agreeing[0], identity[agreeing[0]]), False
-        return None, bool(shared)
-
-    #----- the same cut, or the folder's plain file as the candidate a claimed edition is checked against.
-    @staticmethod
-    def _movie_file(folder, identity):
-        edition = identity.get("edition")
-        wanted = None
-        try:
-            wanted = titles.movie_filename(
-                identity["title"], identity.get("year"), edition=edition,
-                folder=os.path.basename(folder) if edition else None,
-            )
-        except titles.TitleError:
-            wanted = None
-        entries = sorted(e for e in os.listdir(folder) if e.lower().endswith(".mkv"))
-        if wanted and wanted in entries:
-            return os.path.join(folder, wanted), None, False
-        folder_name = os.path.basename(folder)
-        plain = [e for e in entries if not e.startswith(folder_name + " - ")]
-        editions = [e for e in entries if e.startswith(folder_name + " - ")]
-        if edition:
-            candidate = plain[0] if plain else (entries[0] if entries else None)
-            if candidate:
-                return os.path.join(folder, candidate), "holds no '%s' edition, checked against %s" % (
-                    edition, candidate), True
-            return None, "holds no mkv", False
-        if plain:
-            return os.path.join(folder, plain[0]), None, False
-        if editions:
-            return None, "holds only editions (%s); a different cut is not compared" % ", ".join(editions), False
-        return None, "holds no mkv", False
-
-    def _find_movie_incumbent(self, root, identity):
-        prefix = "%s (%s)" % (titles.to_filename(identity["title"]), identity.get("year"))
-        by_name = None
-        scanned = 0
-        for name in sorted(os.listdir(root)):
-            folder = os.path.join(root, name)
-            if name.startswith(".") or not os.path.isdir(folder):
-                continue
-            scanned += 1
-            matched, conflict = self._read_folder_ids(identity, name, ("tmdb", "imdb"))
-            if matched:
-                found, why, other_cut = self._movie_file(folder, identity)
-                if found:
-                    return found, "matched on %s%s" % (matched, ", " + why if why else ""), other_cut
-                return None, "folder matched on %s but %s" % (matched, why), False
-            if by_name is None and not conflict and name.startswith(prefix):
-                by_name = folder
-        if by_name is not None:
-            found, why, other_cut = self._movie_file(by_name, identity)
-            if found:
-                return found, "matched on folder name, no provider id match%s" % (
-                    ", " + why if why else ""), other_cut
-            return None, "folder matched on name but %s" % why, False
-        return None, "scanned %d folder(s), none matched" % scanned, False
-
-    def _find_tv_incumbent(self, root, identity):
-        prefix = "%s (%s)" % (titles.to_filename(identity.get("show") or ""), identity.get("show_year"))
-        season = identity.get("season")
-        first = identity.get("episode")
-        last = identity.get("episode_last")
-        wanted = titles.episode_code(season, first, last)
-        by_name = None
-        scanned = 0
-        for name in sorted(os.listdir(root)):
-            folder = os.path.join(root, name)
-            if name.startswith(".") or not os.path.isdir(folder):
-                continue
-            scanned += 1
-            matched, conflict = self._read_folder_ids(identity, name, ("tvdb", "tmdb"))
-            if matched:
-                found, code = self._episode_file(folder, season, first, last)
-                if found:
-                    return found, "matched on %s as %s" % (matched, code)
-                return None, "show matched on %s, %s not present" % (matched, wanted)
-            if by_name is None and not conflict and name.startswith(prefix):
-                by_name = folder
-        if by_name is not None:
-            found, code = self._episode_file(by_name, season, first, last)
-            if found:
-                return found, "matched on folder name as %s, no provider id match" % code
-        return None, "scanned %d folder(s), none matched" % scanned
-
-    @staticmethod
-    def _episode_file(folder, season, first, last=None):
-        season_dir = os.path.join(folder, titles.season_folder(season))
-        if not os.path.isdir(season_dir):
-            return None, None
-        low = int(first)
-        high = int(last) if last is not None else low
-        #----- an equal range wins;  otherwise the first overlapping one, so a range file answers for either of its episodes.
-        overlapping = None
-        for entry in sorted(e for e in os.listdir(season_dir) if e.lower().endswith(".mkv")):
-            parsed = episodes.parse_filename(os.path.splitext(entry)[0])
-            if parsed is None or parsed.get("weak") or parsed["season"] != int(season):
-                continue
-            code = titles.episode_code(parsed["season"], parsed["first"], parsed["last"])
-            if (parsed["first"], parsed["last"]) == (low, high):
-                return os.path.join(season_dir, entry), code
-            if overlapping is None and parsed["first"] <= high and parsed["last"] >= low:
-                overlapping = (os.path.join(season_dir, entry), code)
-        return overlapping or (None, None)
-
     #----- Routing, the last assessment step
     def _route(self, title_id, container, kind, source):
-        override = read_sidecar(os.path.dirname(source))
+        override = self._override(title_id, source)
         video = container["video"]
         profile = self.settings.profile(kind)
         decision = encode.select(
@@ -1318,31 +1220,33 @@ class Orchestrator:
             gpu_available=self.gpu.available, override=override,
             hevc_gpu_available=self.gpu.hevc_available,
         )
-        if not decision.is_passthrough and "film" not in override:
-            result = self._grain(title_id, source, video, container, profile)
-            self.store.update(title_id, grain_ratio=result.get("ratio"))
-            decision = encode.select(
-                video, kind, profile, grain=result["grain"],
-                gpu_available=self.gpu.available, override=override,
-                hevc_gpu_available=self.gpu.hevc_available,
-            )
-            log.info(
-                "title %s grain probe %s: %s",
-                title_id, os.path.basename(source), result["reason"],
-            )
         if not decision.is_passthrough:
-            if "fields" in override:
-                decision.fields = override["fields"]
-                log.info("title %s field structure %s from the sidecar", title_id, decision.fields)
-            else:
-                fields = self._fields(title_id, source, video, container, profile)
+            grain, fields = self._sample(
+                title_id, source, video, container, profile,
+                want_grain="film" not in override, want_fields="fields" not in override,
+            )
+            if grain is not None:
+                self.store.update(title_id, grain_ratio=grain.get("ratio"))
+                decision = encode.select(
+                    video, kind, profile, grain=grain["grain"],
+                    gpu_available=self.gpu.available, override=override,
+                    hevc_gpu_available=self.gpu.hevc_available,
+                )
+                log.info(
+                    "title %s grain probe %s: %s",
+                    title_id, os.path.basename(source), grain["reason"],
+                )
+            if fields is not None:
                 decision.fields = fields["fields"]
                 log.info(
                     "title %s field probe %s: %s", title_id, fields["fields"], fields.get("reason"),
                 )
-        #----- the parameters travel with the decision, so a settings change never reshapes a queued title.
-        if not decision.is_passthrough:
+            else:
+                decision.fields = override["fields"]
+                log.info("title %s field structure %s from the sidecar", title_id, decision.fields)
+            #----- the parameters travel with the decision, so a settings change never reshapes a queued title.
             decision.params = encode.encoder_params(profile, render_node=self.cfg.render_node)
+            self._dolby_vision_record(title_id, video, decision)
         log.info("title %s router %s", title_id, encode.describe(decision))
         for note in decision.notes:
             log.info("title %s router note: %s", title_id, note)
@@ -1355,6 +1259,18 @@ class Orchestrator:
             decision=decision.as_dict(), encoder=decision.encoder,
         )
         return pools
+
+    #----- an encode of such a file runs as plain HDR10 and drops the RPU, and a header edit cannot write the record.
+    def _dolby_vision_record(self, title_id, video, decision):
+        if not video.get("dv_in_bitstream") or video.get("dolby_vision"):
+            return
+        problem = (
+            "the bitstream carries a Dolby Vision RPU with no container record, "
+            "so an encode would not carry it"
+        )
+        if not (self.store.get(title_id) or {}).get("overridden"):
+            raise HoldError([_reason(state.ROUTED, problem)])
+        decision.notes.append("forced past by operator: %s" % problem)
 
     @classmethod
     def _params_summary(cls, decision):
@@ -1388,44 +1304,36 @@ class Orchestrator:
             )
         return ""
 
-    def _grain(self, title_id, source, video, container, profile):
+    def _sample(self, title_id, source, video, container, profile, want_grain, want_fields):
+        if not (want_grain or want_fields):
+            return None, None
         if self.cfg.dry_run:
-            return {"grain": False, "ratio": None, "reason": "dry run"}
+            grain = {"grain": False, "ratio": None, "reason": "dry run"} if want_grain else None
+            fields = {"fields": media.FIELDS_PROGRESSIVE, "reason": "dry run"} if want_fields else None
+            return grain, fields
         scratch = os.path.join(self.layout.encode, ".probe", str(title_id))
         #----- the wait phase shows until the lock is held, then the run phase replaces it.
         with self._phase(title_id, "waiting for grain probe"), self._grain_lock, \
-                self._phase(title_id, "grain probe"):
+                self._phase(title_id, "grain probe" if want_grain else "field probe"):
             self.layout.guarded_makedirs(scratch)
             try:
-                return media.grain_probe(
-                    source, video, scratch,
+                return media.sample_probes(
+                    source, video, scratch, want_grain=want_grain, want_fields=want_fields,
                     threshold=profile["grain_threshold"], container=container,
                     sample_seconds=profile["grain_sample_seconds"],
                     sample_position=profile["grain_sample_position"],
                     probe_crf=profile["grain_probe_crf"],
                     probe_preset=profile["grain_probe_preset"],
+                    telecine_share=profile["field_telecine_share"],
                 )
             finally:
                 shutil.rmtree(scratch, ignore_errors=True)
-
-    def _fields(self, title_id, source, video, container, profile):
-        if self.cfg.dry_run:
-            return {"fields": media.FIELDS_PROGRESSIVE, "reason": "dry run"}
-        #----- the wait phase shows until the lock is held, then the run phase replaces it.
-        with self._phase(title_id, "waiting for grain probe"), self._grain_lock, \
-                self._phase(title_id, "field probe"):
-            return media.field_probe(
-                source, video, container=container,
-                sample_seconds=profile["grain_sample_seconds"],
-                sample_position=profile["grain_sample_position"],
-                telecine_share=profile["field_telecine_share"],
-            )
 
     def _detect_crop(self, path, video, container):
         #----- cropdetect's floor is the standards limit, one setting, so the defer condition keeps no middle.
         return media.detect_crop_for(path, video, container, self.settings.profile(None))
 
-    #----- Staging, remux and tagging
+    #----- Admission to the encode area
     def _admit(self, title_id, job_id, size, waited):
         need = int(size * float(self.settings.get("encode_headroom")))
         with self._jobs_lock:
@@ -1446,8 +1354,7 @@ class Orchestrator:
         )
         return False
 
-    def _stage(self, title_id, source, job_id, container):
-        size = container.get("size_bytes") or os.path.getsize(source)
+    def _await_space(self, title_id, job_id, size):
         with self._phase(title_id, "waiting for encode space"):
             waited = False
             while not self._admit(title_id, job_id, size, waited):
@@ -1455,78 +1362,108 @@ class Orchestrator:
                 if self.stop_event.wait(30):
                     raise Stopped("stopped while waiting for encode space")
 
-        workdir = self.layout.make_job_dir(job_id)
-        work = os.path.join(workdir, os.path.basename(source))
-        if self.cfg.dry_run:
-            log.info("title %s DRY RUN would copy %s -> %s", title_id, source, work)
-        else:
-            copy_started = time.time()
-            with self._phase(title_id, "copying", watch=work, total=size):
-                shutil.copy2(source, work)
-            copied = time.time() - copy_started
-            log.info(
-                "title %s staged %s, %.1f GB in %.0fs (%.0f MB/s)",
-                title_id, os.path.basename(source), size / 1e9, copied,
-                (size / 1e6 / copied) if copied > 0 else 0,
-            )
-        self.store.advance(
-            title_id, state.STAGED, "copied to the encode area", job_id=job_id, work_path=work
+    def _stored_decision(self, row):
+        stored = row.get("decision") or {}
+        return encode.Decision(
+            stored.get("action") or encode.PASSTHROUGH,
+            stored.get("gate") or 0,
+            stored.get("reason") or "no routing decision stored",
+            encoder=stored.get("encoder"),
+            grain=stored.get("grain"),
+            notes=stored.get("notes"),
+            fields=stored.get("fields"),
+            params=stored.get("params"),
+            devices=stored.get("devices"),
+            encoder_by_device=stored.get("encoder_by_device"),
+            device=stored.get("device"),
         )
-        return workdir, work
 
-    def _remux(self, title_id, work, source, profile):
-        base, ext = os.path.splitext(work)
-        detail = []
-        current = work
-        if ext.lower() != ".mkv":
-            target = base + ".mkv"
-            if self.cfg.dry_run:
-                log.info("title %s DRY RUN would remux %s -> %s", title_id, current, target)
-            else:
-                with self._phase(title_id, "remuxing", watch=target, total=os.path.getsize(current)):
-                    info = media.to_matroska(current, target)
-                detail.append(info["method"])
-                os.remove(current)
-            current = target
+    #----- The passthrough path:  staging, flag repair, tagging and readiness
+    def _passthrough(self, title_id, source, job_id, container, kind, identity, profile, decision):
+        work, detail = self._stage(title_id, source, job_id, container, profile)
+        self._halt()
+        self._remux(title_id, work, detail, profile)
+        self._halt()
+        self._tag(title_id, work, identity, kind)
+        self._ready(title_id, work, identity, kind, profile)
+        self.store.advance(title_id, state.ENCODED, "passthrough: %s" % decision.reason)
+        return work
 
-        stripped = os.path.join(os.path.dirname(current), "stripped.mkv")
+    def _stage(self, title_id, source, job_id, container, profile):
+        size = container.get("size_bytes") or os.path.getsize(source)
+        self._await_space(title_id, job_id, size)
+        name = os.path.splitext(os.path.basename(source))[0] + ".mkv"
         if self.cfg.dry_run:
-            log.info("title %s DRY RUN would strip foreign tracks from %s", title_id, current)
+            work = os.path.join(self.layout.job_dir(job_id), name)
+            log.info("title %s DRY RUN would stage %s -> %s", title_id, source, work)
+            self.store.advance(title_id, state.STAGED, "dry run", job_id=job_id, work_path=work)
+            return work, []
+
+        workdir = self.layout.make_job_dir(job_id)
+        work = os.path.join(workdir, name)
+        keep_langs = profile["keep_langs"]
+        detail = []
+        started = time.time()
+        if not media.is_matroska(container):
+            with self._phase(title_id, "remuxing", watch=work + ".part", total=size):
+                info = media.to_matroska(source, work, container, keep_langs=keep_langs)
+            detail.append(info["method"])
+            if info["dropped"]:
+                detail.append("stripped %d foreign track(s)" % len(info["dropped"]))
+            #----- mkvmerge reads the language its own way;  it writes only when it still finds a foreign track.
+            stripped = os.path.join(workdir, "stripped.mkv")
+            again = media.strip_foreign(work, stripped, keep_langs=keep_langs)
+            if again["stripped"]:
+                detail.append("stripped %d more foreign track(s) by the Matroska language tags" % again["stripped"])
+                os.replace(stripped, work)
+            how = "converted into the encode area"
         else:
-            with self._phase(
-                title_id, "stripping languages", watch=stripped, total=os.path.getsize(current)
-            ):
-                info = media.strip_foreign(current, stripped, keep_langs=profile["keep_langs"])
+            with self._phase(title_id, "stripping languages", watch=work + ".part", total=size):
+                info = media.strip_foreign(source, work, keep_langs=keep_langs)
             if info["stripped"]:
                 detail.append("stripped %d foreign track(s)" % info["stripped"])
-                if current != source:
-                    os.remove(current)
-                current = stripped
-            with self._phase(title_id, "repairing flags"):
-                flags = media.fix_flags_and_language(current, keep_langs=profile["keep_langs"])
-                detail.append("flags and languages normalised")
-                if flags["named_forced"]:
-                    detail.append(
-                        "subtitle %s flagged forced from the track name" % ", ".join(flags["named_forced"])
-                    )
-                video = probemod.probe(current, keep_langs=profile["keep_langs"]).video
-                if video.get("hdr"):
-                    repair = media.repair_hdr_declaration(current, video)
-                    if repair["repaired"]:
-                        detail.append(
-                            "hdr declaration repaired from the bitstream: %s"
-                            % ", ".join(repair["repaired"])
-                        )
-                    if repair["unrepairable"]:
-                        detail.append(
-                            "hdr declaration cannot be repaired by a header edit: %s"
-                            % ", ".join(repair["unrepairable"])
-                        )
-
-        self.store.advance(
-            title_id, state.REMUXED, "; ".join(detail) or "no remux needed", work_path=current
+                how = "stripped into the encode area"
+            #----- nothing dropped means nothing was written, and the file is copied.
+            else:
+                with self._phase(title_id, "copying", watch=work, total=size):
+                    shutil.copy2(source, work)
+                how = "copied to the encode area"
+        elapsed = time.time() - started
+        log.info(
+            "title %s staged %s, %s, %.1f GB in %.0fs (%.0f MB/s)",
+            title_id, os.path.basename(source), how, size / 1e9, elapsed,
+            (size / 1e6 / elapsed) if elapsed > 0 else 0,
         )
-        return current
+        self.store.advance(title_id, state.STAGED, how, job_id=job_id, work_path=work)
+        return work, detail
+
+    def _remux(self, title_id, work, detail, profile):
+        if self.cfg.dry_run:
+            log.info("title %s DRY RUN would repair flags and the hdr declaration on %s", title_id, work)
+            self.store.advance(title_id, state.REMUXED, "dry run")
+            return
+        detail = list(detail)
+        with self._phase(title_id, "repairing flags"):
+            flags = media.fix_flags_and_language(work, keep_langs=profile["keep_langs"])
+            detail.append("flags and languages normalised")
+            if flags["named_forced"]:
+                detail.append(
+                    "subtitle %s flagged forced from the track name" % ", ".join(flags["named_forced"])
+                )
+            video = probemod.probe(work, keep_langs=profile["keep_langs"]).video
+            if video.get("hdr"):
+                repair = media.repair_hdr_declaration(work, video)
+                if repair["repaired"]:
+                    detail.append(
+                        "hdr declaration repaired from the bitstream: %s"
+                        % ", ".join(repair["repaired"])
+                    )
+                if repair["unrepairable"]:
+                    detail.append(
+                        "hdr declaration cannot be repaired by a header edit: %s"
+                        % ", ".join(repair["unrepairable"])
+                    )
+        self.store.advance(title_id, state.REMUXED, "; ".join(detail))
 
     def _tag_xml(self, identity, kind, carry):
         if kind == "movie":
@@ -1538,20 +1475,19 @@ class Orchestrator:
             identity["season"], identity["title"], identity["episode"], carry,
         )
 
-    def _apply_tags(self, path, identity, kind, carry):
+    def _apply_tags(self, path, identity, kind, carry, track_edits=None):
         xml = self._tag_xml(identity, kind, carry)
-        return tags.write_tags(path, xml, segment_title=identity["title"])
+        return tags.write_tags(path, xml, segment_title=identity["title"], track_edits=track_edits)
 
     def _tag(self, title_id, work, identity, kind):
         if self.cfg.dry_run:
             log.info("title %s DRY RUN would write %s tags to %s", title_id, kind, work)
             self.store.advance(title_id, state.TAGGED, "dry run")
-            return {}
+            return
         with self._phase(title_id, "tagging"):
             carry = tags.carry_forward(tags.read_tags(work))
             ratio = self._apply_tags(work, identity, kind, carry)
         self.store.advance(title_id, state.TAGGED, "statistics byte-sum ratio %.4f" % ratio)
-        return carry
 
     def _ready(self, title_id, work, identity, kind, profile):
         if self.cfg.dry_run:
@@ -1579,31 +1515,10 @@ class Orchestrator:
         self.store.advance(title_id, stage, detail)
         return True
 
-    #----- Encoding
-    def _encode(self, title_id, work, workdir, container, kind, source, identity, carry, profile):
-        row = self.store.get(title_id)
-        override = read_sidecar(os.path.dirname(source))
+    #----- The encode path:  one pass from the source in import/ to the output in the encode area
+    def _encode(self, title_id, source, job_id, container, kind, identity, profile, decision):
+        override = self._override(title_id, source)
         video = container["video"]
-        stored = row.get("decision") or {}
-        decision = encode.Decision(
-            stored.get("action") or encode.PASSTHROUGH,
-            stored.get("gate") or 0,
-            stored.get("reason") or "no routing decision stored",
-            encoder=stored.get("encoder"),
-            grain=stored.get("grain"),
-            notes=stored.get("notes"),
-            fields=stored.get("fields"),
-            params=stored.get("params"),
-            devices=stored.get("devices"),
-            encoder_by_device=stored.get("encoder_by_device"),
-            device=stored.get("device"),
-        )
-
-        if decision.is_passthrough:
-            self.store.advance(
-                title_id, state.ENCODED, "passthrough: %s" % decision.reason
-            )
-            return work
 
         #----- the pool that claimed the title binds the encoder;  the row records it before ENCODING.
         with self._claims_lock:
@@ -1617,24 +1532,28 @@ class Orchestrator:
             )
         self.store.update(title_id, decision=decision.as_dict(), encoder=decision.encoder)
 
+        size = container.get("size_bytes") or os.path.getsize(source)
+        self._await_space(title_id, job_id, size)
+
         crop = None
         if override.get("crop"):
             crop = override["crop"]
         elif not self.cfg.dry_run:
             with self._phase(title_id, "detecting crop"):
-                detected = self._detect_crop(work, video, container)
+                detected = self._detect_crop(source, video, container)
             if detected and detected.get("filter"):
                 crop = detected["filter"]
                 log.info(
                     "title %s cropping %s: %d px of bars",
-                    title_id, os.path.basename(work), detected["bars_px"],
+                    title_id, os.path.basename(source), detected["bars_px"],
                 )
 
-        target = os.path.join(workdir, "encoded.mkv")
+        target = os.path.join(self.layout.job_dir(job_id), "encoded.mkv")
         try:
             params = decision.params or encode.encoder_params(profile, render_node=self.cfg.render_node)
             cmd = encode.build_command(
-                decision, work, target, video, params, crop=crop, crf=override.get("crf")
+                decision, source, target, container, params,
+                keep_langs=profile["keep_langs"], crop=crop, crf=override.get("crf"),
             )
         except ValueError as exc:
             raise HoldError(str(exc), stage=state.ENCODING)
@@ -1642,22 +1561,23 @@ class Orchestrator:
         if self.cfg.dry_run:
             log.info("title %s DRY RUN would encode with: %s", title_id, " ".join(cmd))
             self.store.advance(title_id, state.ENCODED, "dry run")
-            return work
+            return target
 
+        self.layout.make_job_dir(job_id)
         started = time.time()
         total_frames = probemod.total_frames(video, container)
         if total_frames and decision.fields == media.FIELDS_TELECINE:
             total_frames = int(total_frames * encode.TELECINE_FRAME_RATIO)
         self.store.advance(
             title_id, state.ENCODING,
-            "%s on %s" % (decision.encoder, decision.device),
+            "%s on %s" % (decision.encoder, decision.device), job_id=job_id,
         )
         try:
             log.info(
                 "title %s encoding %s with %s on %s",
-                title_id, os.path.basename(work), decision.encoder, decision.device,
+                title_id, os.path.basename(source), decision.encoder, decision.device,
             )
-            proc = media.run_cancellable(
+            proc = runner.run_cancellable(
                 cmd,
                 register=self._register_proc,
                 unregister=self._unregister_proc,
@@ -1674,11 +1594,10 @@ class Orchestrator:
 
         elapsed = int(time.time() - started)
         with self._phase(title_id, "tagging output"):
-            tags.refresh_statistics(target)
-            media.fix_flags_and_language(target, keep_langs=profile["keep_langs"])
-            self._apply_tags(target, identity, kind, carry)
-            tags.refresh_statistics(target)
-        os.remove(work)
+            #----- the scraped tags are read from the output, whose flattened names 'carry_forward' skips.
+            carry = tags.carry_forward(tags.read_tags(target))
+            edits, _found = media.flag_edit_args(target, keep_langs=profile["keep_langs"])
+            self._apply_tags(target, identity, kind, carry, track_edits=edits)
         log.info(
             "title %s encoded with %s on %s in %d min",
             title_id, decision.encoder, decision.device, elapsed // 60,
@@ -1712,7 +1631,8 @@ class Orchestrator:
         notes.append("duration %.1f min" % ((out_duration or 0) / 60))
         packets_in = media.packet_count(source)
         packets_out = media.packet_count(work)
-        decision = (self.store.get(title_id) or {}).get("decision") or {}
+        row = self.store.get(title_id) or {}
+        decision = row.get("decision") or {}
         #----- a telecine encode legitimately drops one frame in five;  the count is checked against that.
         telecine = decision.get("fields") == media.FIELDS_TELECINE and decision.get("action") != encode.PASSTHROUGH
         if packets_in and packets_out and telecine:
@@ -1737,13 +1657,20 @@ class Orchestrator:
         if ratio <= tags.STATS_RATIO_FLOOR:
             problems.append("track statistics missing after encode, byte-sum ratio %.4f" % ratio)
         notes.append("statistics ratio %.4f" % ratio)
-        probe = (self.store.get(title_id) or {}).get("probe") or {}
+        probe = row.get("probe") or {}
         baseline = probe.get("video")
         subtitle_baseline = probe.get("subtitles") or []
+        output = probemod.probe(work, keep_langs=profile["keep_langs"]).container
+        chapters_in = int(probe.get("chapters") or 0)
+        chapters_out = int(output.get("chapters") or 0)
+        if chapters_in and chapters_out != chapters_in:
+            problems.append("chapter count changed, %d in and %d out" % (chapters_in, chapters_out))
+        elif chapters_in:
+            notes.append("%d chapter(s) preserved" % chapters_out)
         ok, readiness_problems = tags.readiness(
             work, kind, identity["title"], show=identity.get("show"), hdr_baseline=baseline,
             required=tags.movie_required(identity), keep_langs=profile["keep_langs"],
-            subtitle_baseline=subtitle_baseline,
+            subtitle_baseline=subtitle_baseline, video=output["video"],
         )
         if not ok:
             problems += ["published file failed readiness: %s" % p for p in readiness_problems]
@@ -1755,6 +1682,7 @@ class Orchestrator:
                 notes.append("subtitle tracks intact")
         self.store.update(title_id, output_probe=compare.measure(
             work, keep_langs=profile["keep_langs"], efficiency=profile.get("codec_efficiency"),
+            container=output,
         ))
         if problems:
             if self._forced(title_id, state.VERIFIED, problems):
@@ -1887,84 +1815,12 @@ class Orchestrator:
         log.info("title %s quarantined %s: %s", title_id, os.path.basename(source), reason)
         return "quarantined"
 
-    #----- Library repair copies and operator retries
+    def discard(self, title_id, source):
+        return self._quarantine(title_id, source, "discarded by operator")
+
+    #----- Operator retries
     def refresh_lookup(self, title_id):
         self._fresh_lookups.add(title_id)
-
-    def import_finding(self, finding_id):
-        finding = self.store.finding(finding_id)
-        if finding is None:
-            raise ValueError("no such finding")
-        if finding.get("imported_title_id"):
-            row = self.store.get(finding["imported_title_id"])
-            if row and state.in_pipeline(row["stage"]):
-                raise ValueError(
-                    "already in the pipeline as title %d at %s"
-                    % (row["id"], row["stage"])
-                )
-        if self.cfg.dry_run:
-            log.info("DRY RUN would copy %s into import for repair", finding["path"])
-            return {"ok": True, "action": "dry run", "path": finding["path"]}
-        #----- the test and the record share the lock, so two requests cannot both start a copy.
-        with self._imports_lock:
-            record = self._imports.get(finding_id)
-            if record and not record["done"] and record["error"] is None:
-                raise ValueError("copy already running for finding %d" % finding_id)
-            try:
-                destination = self.layout.import_destination(finding["path"])
-                total = os.path.getsize(finding["path"])
-            except OSError as exc:
-                raise ValueError(str(exc))
-            for other in self._imports.values():
-                if other["destination"] == destination and not other["done"] and other["error"] is None:
-                    raise ValueError("a copy to %s is already running" % destination)
-            self._imports[finding_id] = {
-                "destination": destination,
-                "total": total,
-                "started_at": time.time(),
-                "error": None,
-                "done": False,
-            }
-        threading.Thread(
-            target=self._copy_finding, args=(finding_id, finding["path"]),
-            name="import-%d" % finding_id, daemon=True,
-        ).start()
-        log.info("finding %d copy started, %s -> %s", finding_id, finding["path"], destination)
-        return {"ok": True, "action": "copy started", "path": destination}
-
-    def _copy_finding(self, finding_id, source):
-        try:
-            destination = self.layout.copy_to_import(source)
-        except Exception as exc:
-            log.warning("finding %d copy failed: %s", finding_id, exc)
-            with self._imports_lock:
-                self._imports[finding_id]["error"] = str(exc)
-            return
-        self.store.finding_mark_import(finding_id, destination)
-        with self._imports_lock:
-            self._imports[finding_id]["done"] = True
-        log.info("finding %d queued for repair, copied to %s", finding_id, destination)
-
-    def import_progress(self, finding_id):
-        with self._imports_lock:
-            record = self._imports.get(finding_id)
-            if record is None:
-                return None
-            record = dict(record)
-        copying = not record["done"] and record["error"] is None
-        copied = None
-        #----- progress is the size of the growing '.part', no callback in the copy.
-        if copying:
-            try:
-                copied = os.path.getsize(record["destination"] + ".part")
-            except OSError:
-                copied = None
-        return {
-            "copying": copying,
-            "copied_bytes": copied,
-            "total_bytes": record["total"],
-            "error": record["error"],
-        }
 
     #----- Reporting
     def _depths(self):

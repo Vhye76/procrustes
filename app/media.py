@@ -1,10 +1,8 @@
 import logging
 import os
 import re
-import subprocess
-import threading
 
-from . import probe as probemod
+from . import probe as probemod, runner
 
 log = logging.getLogger("media")
 
@@ -12,7 +10,7 @@ FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 MKVMERGE = os.environ.get("MKVMERGE", "mkvmerge")
 MKVPROPEDIT = os.environ.get("MKVPROPEDIT", "mkvpropedit")
 
-KEEP_LANGS = ("eng", "en", "und")
+KEEP_LANGS = probemod.KEEP_LANGS
 
 TEXT_SUBTITLE_CODECS = ("mov_text", "subrip", "srt", "ass", "ssa", "webvtt", "text")
 
@@ -24,6 +22,7 @@ GRAIN_SAMPLE_POSITION = 0.45
 GRAIN_THRESHOLD = 0.18
 GRAIN_PROBE_CRF = "20"
 GRAIN_PROBE_PRESET = "ultrafast"
+GRAIN_DENOISE = "hqdn3d=4:3:6:4.5"
 
 CROP_SAMPLE_COUNT = 6
 CROP_SAMPLE_SECONDS = 2
@@ -67,59 +66,6 @@ class MediaError(RuntimeError):
     pass
 
 
-#----- Process execution
-def run(cmd, timeout=None):
-    log.debug("running %s", " ".join(str(c) for c in cmd))
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-
-
-class Result:
-    def __init__(self, returncode, stdout, stderr):
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
-
-
-def run_cancellable(cmd, register=None, unregister=None, on_progress=None):
-    log.debug("running %s", " ".join(str(c) for c in cmd))
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    )
-    if register:
-        register(proc)
-
-    errors = []
-
-    def drain_stderr():
-        for line in proc.stderr:
-            errors.append(line)
-
-    #----- stderr must be drained or the child blocks once its pipe fills.
-    drainer = threading.Thread(target=drain_stderr, name="stderr-drain", daemon=True)
-    drainer.start()
-
-    fields = {}
-    try:
-        for line in proc.stdout:
-            key, sep, value = line.strip().partition("=")
-            if not sep:
-                continue
-            fields[key] = value
-            if key == "progress":
-                if on_progress:
-                    try:
-                        on_progress(dict(fields))
-                    except Exception:
-                        log.exception("progress callback failed")
-                fields.clear()
-        proc.wait()
-    finally:
-        drainer.join(timeout=10)
-        if unregister:
-            unregister(proc)
-    return Result(proc.returncode, "", "".join(errors))
-
-
 #----- Stream counting
 def chapter_count(path):
     data = probemod.ffprobe_json(path, ["-show_chapters"])
@@ -140,42 +86,64 @@ def packet_count(path, stream="v:0"):
 
 
 #----- Container conversion
-def to_matroska(src, dst):
+def is_matroska(container):
+    return "matroska" in (container.get("format_name") or "").lower()
+
+
+#----- the kept-language audio and subtitle streams as explicit maps, with a codec for each kept subtitle.
+def stream_selection(container, keep_langs=None):
+    keep_langs = tuple(keep_langs or KEEP_LANGS)
+    matroska = is_matroska(container)
+    maps = []
+    subtitle_args = []
+    dropped = []
+    kept_subtitles = 0
+    for kind, key in (("audio", "audio"), ("subtitles", "subtitles")):
+        for track in container.get(key) or []:
+            lang = (track.get("language") or "und").lower()
+            if lang not in keep_langs:
+                dropped.append("%s:%s%s" % (kind, lang, " forced" if track.get("forced") else ""))
+                continue
+            maps += ["-map", "0:%d" % int(track["index"])]
+            if kind == "subtitles":
+                codec = (track.get("codec") or "").lower()
+                #----- ffmpeg encodes a subtitle text to text and never bitmap to text, so a bitmap stream is copied.
+                wanted = "srt" if not matroska and codec in TEXT_SUBTITLE_CODECS else "copy"
+                subtitle_args += ["-c:s:%d" % kept_subtitles, wanted]
+                kept_subtitles += 1
+    return {"maps": maps, "subtitle_args": subtitle_args, "dropped": dropped}
+
+
+def to_matroska(src, dst, container, keep_langs=None):
     src = str(src)
-    data = probemod.ffprobe_json(src, ["-show_streams", "-show_format"])
-    names = ((data.get("format") or {}).get("format_name") or "").lower().split(",")
+    names = (container.get("format_name") or "").lower().split(",")
+    selection = stream_selection(container, keep_langs)
     log.debug("container conversion of %s, format %s", os.path.basename(src), ",".join(names))
     if "avi" in names:
-        return _avi_to_mkv(src, dst)
-    subtitles = [
-        (s.get("codec_name") or "").lower()
-        for s in data.get("streams") or [] if s.get("codec_type") == "subtitle"
-    ]
-    return _mp4_to_mkv(src, dst, subtitles)
+        result = _avi_to_mkv(src, dst, selection)
+    else:
+        result = _mp4_to_mkv(src, dst, selection)
+    result["dropped"] = selection["dropped"]
+    if selection["dropped"]:
+        log.info(
+            "conversion dropped %d foreign track(s): %s",
+            len(selection["dropped"]), ", ".join(selection["dropped"]),
+        )
+    return result
 
 
-#----- ffmpeg encodes a subtitle text to text and never bitmap to text, so a bitmap stream is copied.
-def _subtitle_codec_args(subtitles):
-    args = []
-    for index, codec in enumerate(subtitles):
-        args += ["-c:s:%d" % index, "srt" if codec in TEXT_SUBTITLE_CODECS else "copy"]
-    return args
-
-
-def _mp4_to_mkv(src, dst, subtitles=()):
+def _mp4_to_mkv(src, dst, selection):
     chapters_in = chapter_count(src)
     tmp = str(dst) + ".part"
-    cmd = [
-        FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", src,
-        "-map", "0:v", "-map", "0:a", "-map", "0:s?", "-map_chapters", "0",
-        "-c:v", "copy", "-c:a", "copy",
-    ]
-    cmd += _subtitle_codec_args(subtitles)
+    cmd = [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-map", "0:v"]
+    cmd += selection["maps"]
+    cmd += ["-map_chapters", "0", "-c:v", "copy", "-c:a", "copy"]
+    cmd += selection["subtitle_args"]
     cmd += [
     #----- a .part temp name gives ffmpeg no muxer to infer, so it is named explicitly.
         "-f", "matroska", tmp,
     ]
-    proc = run(cmd)
+    proc = runner.run(cmd)
     if proc.returncode != 0:
         _unlink(tmp)
         raise MediaError("mp4 to mkv remux failed: %s" % (proc.stderr or "").strip()[-400:])
@@ -197,18 +165,18 @@ def _mp4_to_mkv(src, dst, subtitles=()):
     return result
 
 
-def _avi_to_mkv(src, dst):
+def _avi_to_mkv(src, dst, selection):
     packets_in = packet_count(src)
     tmp = str(dst) + ".part"
     cmd = [
         FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-        "-fflags", "+genpts", "-i", src,
-        "-map", "0:v", "-map", "0:a", "-map", "0:s?",
-        "-c:v", "copy", "-c:a", "copy", "-c:s", "copy",
-        "-bsf:v", "mpeg4_unpack_bframes",
-        "-f", "matroska", tmp,
+        "-fflags", "+genpts", "-i", src, "-map", "0:v",
     ]
-    proc = run(cmd)
+    cmd += selection["maps"]
+    cmd += ["-c:v", "copy", "-c:a", "copy"]
+    cmd += selection["subtitle_args"]
+    cmd += ["-bsf:v", "mpeg4_unpack_bframes", "-f", "matroska", tmp]
+    proc = runner.run(cmd)
     if proc.returncode != 0:
         _unlink(tmp)
         raise MediaError("avi to mkv remux failed: %s" % (proc.stderr or "").strip()[-400:])
@@ -276,7 +244,7 @@ def strip_foreign(src, dst, keep_langs=None):
     cmd += ["-a", ",".join(keep_audio)] if keep_audio else ["-A"]
     cmd += ["-s", ",".join(keep_subs)] if keep_subs else ["-S"]
     cmd += [str(src)]
-    proc = run(cmd)
+    proc = runner.run(cmd)
     if proc.returncode not in (0, 1):
         _unlink(tmp)
         raise MediaError("language strip failed: %s" % (proc.stdout or "").strip()[-400:])
@@ -287,7 +255,7 @@ def strip_foreign(src, dst, keep_langs=None):
     return {"stripped": len(dropped), "dropped": dropped, "output": str(dst)}
 
 
-def fix_flags_and_language(path, keep_langs=None):
+def flag_edit_args(path, keep_langs=None):
     keep_langs = tuple(keep_langs or KEEP_LANGS)
     rows, _ = probemod.track_selectors(path)
     args = []
@@ -322,25 +290,27 @@ def fix_flags_and_language(path, keep_langs=None):
                 named.append(row["selector"])
                 args += ["--set", "flag-forced=1"]
 
+    edits = sum(1 for a in args if a == "--edit")
+    if edits:
+        log.info(
+            "track flags to repair, %d edit(s), default audio is %s, %s%s",
+            edits, first_audio,
+            "forced subtitle default is %s" % first_forced if first_forced else "no forced subtitle",
+            ", flagged forced from the track name: %s" % ", ".join(named) if named else "",
+        )
+    return args, {"edits": edits, "named_forced": named}
+
+
+def fix_flags_and_language(path, keep_langs=None):
+    args, found = flag_edit_args(path, keep_langs)
     if not args:
         log.info("track flags and languages already correct, no edit needed")
-        return {"edits": 0, "named_forced": []}
-
-    proc = run([MKVPROPEDIT, str(path)] + args)
+        return found
+    proc = runner.run([MKVPROPEDIT, str(path)] + args, timeout=runner.EDIT_TIMEOUT)
     if proc.returncode != 0:
-        raise MediaError(
-            "mkvpropedit flag fix failed rc=%d: %s"
-            % (proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:])
-        )
-    edits = sum(1 for a in args if a == "--edit")
-    log.info(
-        "track flags repaired, %d edit(s), default audio is %s, %s%s",
-        edits, first_audio,
-        "forced subtitle default is %s" % first_forced if first_forced else "no forced subtitle",
-        ", flagged forced from the track name: %s" % ", ".join(named) if named else "",
-    )
+        raise MediaError("mkvpropedit flag fix failed %s" % runner.failure(proc))
     log.debug("mkvpropedit args: %s", " ".join(args))
-    return {"edits": edits, "named_forced": named}
+    return found
 
 
 #----- HDR declaration repair
@@ -389,12 +359,11 @@ def repair_hdr_declaration(path, video):
     if selector is None:
         raise MediaError("no video track to repair the hdr declaration on")
 
-    proc = run([MKVPROPEDIT, str(path), "--edit", "track:%s" % selector] + args)
+    proc = runner.run(
+        [MKVPROPEDIT, str(path), "--edit", "track:%s" % selector] + args, timeout=runner.EDIT_TIMEOUT,
+    )
     if proc.returncode != 0:
-        raise MediaError(
-            "mkvpropedit hdr declaration repair failed rc=%d: %s"
-            % (proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:])
-        )
+        raise MediaError("mkvpropedit hdr declaration repair failed %s" % runner.failure(proc))
     result["edits"] = len(args) // 2
     result["written"] = written
     log.info(
@@ -406,8 +375,8 @@ def repair_hdr_declaration(path, video):
 
 
 #----- Crop detection
-def _black_level(path, offset, depth):
-    proc = run(
+def _black_level(path, offset):
+    proc = runner.run(
         [
             FFMPEG, "-hide_banner", "-nostdin", "-ss", str(offset), "-t", str(CROP_SAMPLE_SECONDS),
             "-i", str(path), "-map", "0:v:0", "-vf", "signalstats,metadata=print:file=-",
@@ -480,7 +449,7 @@ def detect_crop(path, video, container=None, sample_count=None, sample_seconds=N
 
     start, end, step = _crop_positions(duration, sample_count)
     #----- the limit follows the source's own black, never below the depth-scaled floor.
-    black = _black_level(path, int(start), depth)
+    black = _black_level(path, int(start))
     cap = int((2 ** depth) * black_level_cap)
     limit = floor
     if black is not None:
@@ -497,7 +466,7 @@ def detect_crop(path, video, container=None, sample_count=None, sample_seconds=N
     while attempts < sample_attempts and position <= end - sample_seconds and len(samples) < sample_count:
         attempts += 1
         offset = int(position)
-        proc = run(
+        proc = runner.run(
             [
                 FFMPEG, "-hide_banner", "-nostdin", "-ss", str(offset), "-t", str(sample_seconds),
                 "-i", str(path), "-map", "0:v:0",
@@ -597,13 +566,16 @@ def field_probe(path, video, container=None, sample_seconds=None, sample_positio
     if not duration:
         return {"fields": FIELDS_PROGRESSIVE, "reason": "no usable duration, assumed progressive"}
     offset = int(duration * sample_position) if duration >= sample_seconds * 2 else 0
-    proc = run(
+    proc = runner.run(
         [
             FFMPEG, "-nostdin", "-hide_banner", "-ss", str(offset), "-t", str(sample_seconds),
             "-i", str(path), "-map", "0:v:0", "-an", "-sn", "-vf", "idet", "-f", "null", "-",
         ]
     )
-    text = proc.stderr or ""
+    return _field_result(proc.stderr or "", telecine_share)
+
+
+def _field_result(text, telecine_share):
     multi = _IDET_MULTI.findall(text)
     repeat = _IDET_REPEAT.findall(text)
     if not multi:
@@ -659,7 +631,7 @@ def grain_probe(path, video, workdir, threshold=None, container=None, sample_sec
     sizes = {}
     for label, target, filters in (
         ("clean", clean, None),
-        ("denoised", denoised, "hqdn3d=4:3:6:4.5"),
+        ("denoised", denoised, GRAIN_DENOISE),
     ):
         cmd = [
             FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
@@ -673,7 +645,7 @@ def grain_probe(path, video, workdir, threshold=None, container=None, sample_sec
             "-x265-params", "log-level=none",
             "-f", "matroska", target,
         ]
-        proc = run(cmd)
+        proc = runner.run(cmd)
         if proc.returncode != 0:
             _unlink(clean)
             _unlink(denoised)
@@ -686,7 +658,10 @@ def grain_probe(path, video, workdir, threshold=None, container=None, sample_sec
 
     _unlink(clean)
     _unlink(denoised)
+    return _grain_result(sizes, threshold)
 
+
+def _grain_result(sizes, threshold):
     if not sizes.get("clean"):
         return {"grain": False, "ratio": None, "reason": "probe produced an empty sample"}
 
@@ -703,3 +678,56 @@ def grain_probe(path, video, workdir, threshold=None, container=None, sample_sec
         "denoised_bytes": sizes["denoised"],
         "reason": "denoise removed %.1f%% of the encoded size" % (ratio * 100),
     }
+
+
+#----- one decode split three ways when both probes run on a clip long enough to sample;  otherwise each runs alone.
+def sample_probes(path, video, workdir, want_grain=True, want_fields=True, threshold=None, container=None,
+                  sample_seconds=None, sample_position=None, probe_crf=None, probe_preset=None,
+                  telecine_share=None):
+    seconds = int(sample_seconds or GRAIN_SAMPLE_SECONDS)
+    duration = probemod.usable_duration(video, container)
+    if not (want_grain and want_fields and duration and duration >= seconds * 2):
+        grain = None
+        fields = None
+        if want_grain:
+            grain = grain_probe(
+                path, video, workdir, threshold=threshold, container=container, sample_seconds=sample_seconds,
+                sample_position=sample_position, probe_crf=probe_crf, probe_preset=probe_preset,
+            )
+        if want_fields:
+            fields = field_probe(
+                path, video, container=container, sample_seconds=sample_seconds,
+                sample_position=sample_position, telecine_share=telecine_share,
+            )
+        return grain, fields
+
+    threshold = GRAIN_THRESHOLD if threshold is None else threshold
+    position = GRAIN_SAMPLE_POSITION if sample_position is None else float(sample_position)
+    crf = str(GRAIN_PROBE_CRF if probe_crf is None else probe_crf)
+    preset = str(probe_preset or GRAIN_PROBE_PRESET)
+    share = float(telecine_share or FIELD_TELECINE_SHARE)
+    offset = int(duration * position)
+    clean = os.path.join(workdir, "grain_clean.mkv")
+    denoised = os.path.join(workdir, "grain_denoised.mkv")
+    encoder = [
+        "-c:v", "libx265", "-preset", preset, "-crf", crf,
+        "-x265-params", "log-level=none", "-f", "matroska",
+    ]
+    graph = "[0:v:0]split=3[clean][pre][scan];[pre]%s[denoised];[scan]idet[fields]" % GRAIN_DENOISE
+    cmd = [
+        FFMPEG, "-nostdin", "-hide_banner", "-y",
+        "-ss", str(offset), "-t", str(seconds), "-i", str(path), "-filter_complex", graph,
+        "-map", "[clean]",
+    ]
+    cmd += encoder + [clean, "-map", "[denoised]"] + encoder + [denoised, "-map", "[fields]", "-f", "null", "-"]
+    proc = runner.run(cmd)
+    text = proc.stderr or ""
+    if proc.returncode != 0:
+        _unlink(clean)
+        _unlink(denoised)
+        grain = {"grain": False, "ratio": None, "reason": "probe encode failed: %s" % text.strip()[-200:]}
+        return grain, _field_result(text, share)
+    sizes = {"clean": os.path.getsize(clean), "denoised": os.path.getsize(denoised)}
+    _unlink(clean)
+    _unlink(denoised)
+    return _grain_result(sizes, threshold), _field_result(text, share)

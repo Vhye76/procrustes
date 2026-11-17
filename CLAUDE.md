@@ -18,7 +18,7 @@ A PROVIDER ID IS NEVER GUESSED, AND NOTHING PASSES IDENTIFICATION UNIDENTIFIED. 
 
 ## 3.  Repository layout
 
-README.md carries the module tree.  Two things it does not say:  'app/static/' is vanilla JS with no framework, and 'app/data/' holds FileBot's release-group and media-source lists, CC0, and the Moby word list, public domain, each vendored with SOURCES.
+README.md carries the module tree.  Two things it does not say:  'app/static/' is vanilla JS with no framework, its four signed-in pages sharing 'common.js' and 'common.css', which 'webui.SHARED_ASSETS' serves without a session, and 'app/data/' holds FileBot's release-group and media-source lists, CC0, and the Moby word list, public domain, each vendored with SOURCES.
 
 'app/' is a single Python package with two third-party dependencies and no more.  The standard library is sufficient for everything else and the HTTP client is hand-rolled on urllib.  KEEP IT THAT WAY.  No requests, no npm, no framework, no CDN.
 
@@ -51,7 +51,7 @@ encode/       the entire per-title work area, one directory per running job
 complete/     TERMINAL, collected by hand
 complete/.quarantine/   retired sources and rejected incoming files
 hold/         needs a decision
-config/       state.db, the instance lock, provider cache, cached posters, logs
+config/       state.db, the instance lock, provider cache, cached posters, logs, the generated certificate
 ```
 
 QUARANTINE LIVES UNDER 'complete/', a dotted directory beside finished work.  The only reads of 'complete/' are the section 8 incumbent lookup, which matches provider-id folders and skips a dotted name, and the per-row file checks of '_close_collected', so a dotted sibling costs nothing.
@@ -62,21 +62,22 @@ THE ENTRYPOINT TAKES OWNERSHIP OF THE WRITABLE MOUNT POINTS BEFORE DROPPING PRIV
 
 DEGRADE, DO NOT FAIL, APPLIES TO THE LIBRARIES ONLY.  Without a library mount the incumbent comparison is skipped and every title is treated as new, logged at startup and shown in the UI.
 
-THE WHOLE PER-TITLE WORK AREA LIVES ON THE ENCODE MOUNT, NOT JUST THE ENCODE ITSELF.  An x265 encode is CPU bound;  the expensive I/O is on either side, each pass rewriting the whole file:
+EVERY FILE THE PIPELINE WRITES FOR A TITLE IS WRITTEN ON THE ENCODE MOUNT, AND WRITTEN THERE ONCE.  The encode mount is the fast storage and the one that wears, so each title takes one full-file write and every later step is a header edit or a read:
 
 ```
-mp4 to mkv or avi to mkv remux     full read + full write
-language strip                     full read + full write
-encode                             full read + full write
-packet count verification          full read of the source and of the output
-statistics and tag writes          header rewrites plus a full re-read on re-add
+passthrough, Matroska, nothing to drop      one copy
+passthrough, Matroska, foreign tracks       one mkvmerge strip, read straight from import/
+passthrough, other container                one ffmpeg conversion from import/, dropping foreign tracks as it goes
+encode                                      one ffmpeg run from import/:  conversion, strip and encode together
+flags, HDR declaration, tags, statistics    header edits, plus one full read for the statistics
+packet count verification                   one full read of the source and one of the output
 ```
 
-So copy in once, do everything on the encode mount, move out once.  Startup compares 'os.stat().st_dev' of the encode mount against the complete mount and warns when they match.
+The source in 'import/' is read where it lies and never modified, which is what lets the first rewrite stand in for a copy.  A pre-encode work file would be a second write, so an encode-bound title has none;  section 6 carries what that moves.  A second write happens in one case:  a conversion whose output mkvmerge still reads as carrying a foreign track, which 'media.strip_foreign' then drops.  Startup compares 'os.stat().st_dev' of the encode mount against the complete mount and warns when they match.
 
-STAGING HAPPENS BEHIND THE ENCODER SLOT.  A title is staged by the pool thread that will encode it, so at most 'cpu_slots + gpu_slots + 1' job directories are held at once whatever 'max_jobs' says, and section 19's reclaim holds the encode area to that on disk.
+STAGING HAPPENS BEHIND THE ENCODER SLOT.  A title's job directory is written by the pool thread that claimed it, so at most 'cpu_slots + gpu_slots + 1' job directories are held at once whatever 'max_jobs' says, and section 19's reclaim holds the encode area to that on disk.
 
-Admission control requires roughly 'encode_headroom' times the source size free before a job starts, beyond what running jobs are still owed.  Free space alone is the same figure for every thread admitted together, so each admitted job reserves its need in 'orchestrator._reserved' and an admission subtracts every other job's reservation less what its directory already holds.  There is no guard for memory:  sizing CONTAINER_MEM is the operator's call and an OOM kill mid encode is an accepted failure mode.
+Admission control requires roughly 'encode_headroom' times the source size free before a job starts, beyond what running jobs are still owed.  Free space alone is the same figure for every thread admitted together, so each admitted job reserves its need in 'orchestrator._reserved' and an admission subtracts every other job's reservation less what its directory already holds.  With one write per title the default headroom of 3.0 overstates the need, which is at most the source size;  it is the operator's figure.  There is no guard for memory:  sizing CONTAINER_MEM is the operator's call and an OOM kill mid encode is an accepted failure mode.
 
 ## 5.  Configuration
 
@@ -88,9 +89,10 @@ MEDIA_ENCODE         <root>/encode     optional, per-title work area on faster s
 MEDIA_CONFIG         <root>/config     optional, state.db, lock, cache, logs
 LIBRARY_MOVIES       unset             ro movie library
 LIBRARY_TV           unset             ro tv library
-CERT_DIR             /certs            ro, holds the TLS certificate and key
+CERT_DIR             /certs            optional ro mount holding a supplied TLS certificate and key
 TLS_CERT_FILE        fullchain.pem     certificate name within CERT_DIR
 TLS_KEY_FILE         privkey.pem       private key name within CERT_DIR
+TLS_HOSTNAMES        localhost,127.0.0.1  names and addresses in the generated certificate, see section 25
 PUID / PGID          required          identity the supervisor drops to
 RENDER_GID           unset             supplementary group for /dev/dri, GPU off if unset
 RENDER_NODE          /dev/dri/renderD128  render node the GPU probe and QSV encoder use
@@ -136,9 +138,12 @@ MKVMERGE     mkvmerge      probe.py, media.py
 MKVPROPEDIT  mkvpropedit   media.py, tags.py
 MKVEXTRACT   mkvextract    tags.py
 VAINFO       vainfo        gpu.py
+OPENSSL      openssl       tls.py
 ```
 
-'RENDER_NODE' has a module-level fallback at 'gpu.py' and 'encode.py' as well;  the Config value wins whenever a cfg is passed, and a change has to be made in both places.
+'RENDER_NODE' is read by Config alone:  'gpu.probe' takes the cfg, and the encode command takes the node from the decision's stored 'params'.
+
+EVERY TOOL RUNS THROUGH 'app/runner.py'.  'runner.run' is the one captured subprocess call, with 'PROBE_TIMEOUT' for a probe, 'EDIT_TIMEOUT' for a header edit and no timeout for a full-file rewrite;  'runner.run_cancellable' is the tracked encode of section 19;  'runner.failure' is the one rendering of an exit code with the tail of both streams, since mkvpropedit reports on stdout.
 
 ## 6.  The chain
 
@@ -149,30 +154,32 @@ SCREENED     minimum standards           fail -> collected, see below
 IDENTIFIED   provider ID resolution      fail -> collected; transient -> retry with backoff
 COMPARED     against complete/ and the library   loss -> QUARANTINE, ambiguous or in-flight sibling -> collected
 ROUTED       encoder chosen, waiting for a slot on its pool
-STAGED       copy into the encode job directory
-REMUXED      container conversion if needed, then language strip, then flag repair
-TAGGED       movie MOVIE block, or the three-level TV hierarchy
-READY        the readiness gate           fail -> HELD, forceable
-ENCODING     the encoder is running, frames done of total and ETA on /api/status
-ENCODED      route per section 14, or pass through
-VERIFIED     duration, packets, statistics, readiness, HDR   fail -> HELD, forceable
+STAGED       passthrough only:  the one write into the job directory, a copy, a strip or a conversion
+REMUXED      passthrough only:  flag repair and the HDR declaration repair
+TAGGED       passthrough only:  movie MOVIE block, or the three-level TV hierarchy
+READY        passthrough only:  the readiness gate           fail -> HELD, forceable
+ENCODING     encode only:  the encoder is running from import/, frames done of total and ETA on /api/status
+ENCODED      the encode finished and its output is tagged, or the title passed through
+VERIFIED     duration, packets, chapters, statistics, readiness, HDR   fail -> HELD, forceable
 PUBLISHED    move to complete/, TERMINAL as far as a user is concerned
 CLEANUP      source to quarantine, encode job directory wiped
 ```
 
 ASSESSMENT AND ENCODING ARE TWO HALVES ON SEPARATE THREADS.  'max_jobs' assessment workers take a title from DETECTED through ROUTED;  the title is then eligible for one or more of three pools by its decision, 'cpu' with 'cpu_slots' threads, 'gpu' with 'gpu_slots', or 'passthrough' with one, and the pool thread that claims it does everything from staging to cleanup.
 
-THE STORE IS THE QUEUE, AND THE ORDER IS THE OPERATOR'S.  There is no in-memory queue.  Every row whose stage is neither stopped (HELD, QUARANTINED, FAILED) nor complete (PUBLISHED, CLEANUP) is queued, ordered by 'queue_order', and a worker takes the first unclaimed row that belongs to it:  an assessment worker one in an assessment stage, a pool thread one whose stored decision lists its pool, and an HEVC decision under section 14's 'both' lists two.  A claim is an entry in 'orchestrator._claims' under one lock, held from the pick to the end of the worker's run;  in-memory is correct because section 19 guarantees one process.  A later-stage row with no stored decision is re-assessed by the assessment pick.  Resume is the same pick loop on startup, so a title resumes at its stored place;  a PUBLISHED row is not queued and is not re-run, a cleanup failure notwithstanding.
+THE STORE IS THE QUEUE, AND THE ORDER IS THE OPERATOR'S.  There is no in-memory queue.  Every row whose stage is neither stopped (HELD, QUARANTINED, FAILED) nor complete (PUBLISHED, CLEANUP) is queued, ordered by 'queue_order', and a worker takes the first unclaimed row that belongs to it:  an assessment worker one in an assessment stage, a pool thread one whose stored decision lists its pool, and an HEVC decision under section 14's 'both' lists two.  A claim is an entry in 'orchestrator._claims' under one lock, held from the pick to the end of the worker's run;  in-memory is correct because section 19 guarantees one process.  An idle worker waits on 'orchestrator._wake' and is woken by every store transition through 'Store.on_change', a generation counter closing the gap between a failed pick and the wait;  'IDLE_WAIT' is the fallback.  The pick reads 'Store.queue_rows', a projection of the queue columns and the decision alone.  A later-stage row with no stored decision is re-assessed by the assessment pick.  Resume is the same pick loop on startup, so a title resumes at its stored place;  a PUBLISHED row is not queued and is not re-run, a cleanup failure notwithstanding.
 
-'Store.place' gives a row its place when it enters or re-enters the queue:  detection, reimport, retry, force, identify and an expired backoff all put it at the back;  an episode joins the end of its show's block, and 'place' runs again at IDENTIFIED once the show is known, so a show's queued episodes are always contiguous.  'POST /api/queue' takes the whole unlocked order as '{"id": n}' and '{"show": name}' items, a show item standing for every queued episode of that show in season and episode order, and refuses the batch when it omits a queued row, repeats one, or names a row any worker holds, an assessment worker included.  Forget refuses a row any worker holds:  'Orchestrator.forget' checks the claim and deletes the row under the claims lock, so no worker writes to a row that is gone.  'queue_view' gives every claimed row 'slot', its pool, and 'processing', its place in claim order, with no queue position, and numbers the waiting rows from 1 by 'queue_order';  '/api/titles' carries 'queue_position', 'processing_position', 'locked' and 'slot' on every row.  EVERY TITLE IS IN ONE DASHBOARD BOX.  A title a worker holds is in Processing, one tile each, whatever its stage;  a waiting title is in Queue, draggable, an episode grouped under its show;  Held and Ready to promote take only rows no worker holds.
+'Store.place' gives a row its place when it enters or re-enters the queue, writing only the rows whose order changes, one row for a place at the back:  detection, reimport, retry, force, identify and an expired backoff all put it at the back;  an episode joins the end of its show's block, and 'place' runs again at IDENTIFIED once the show is known, so a show's queued episodes are always contiguous.  'POST /api/queue' takes the whole unlocked order as '{"id": n}' and '{"show": name}' items, a show item standing for every queued episode of that show in season and episode order, and refuses the batch when it omits a queued row, repeats one, or names a row any worker holds, an assessment worker included.  Forget refuses a row any worker holds:  'Orchestrator.forget' checks the claim and deletes the row under the claims lock, so no worker writes to a row that is gone.  'queue_view' gives every claimed row 'slot', its pool, and 'processing', its place in claim order, with no queue position, and numbers the waiting rows from 1 by 'queue_order';  '/api/titles' carries 'queue_position', 'processing_position', 'locked' and 'slot' on every row.  EVERY TITLE IS IN ONE DASHBOARD BOX.  A title a worker holds is in Processing, one tile each, whatever its stage;  a waiting title is in Queue, draggable, an episode grouped under its show;  Held and Ready to promote take only rows no worker holds.
 
-EVERY LIST READ OF THE STORE IS CAPPED AT 1000 ROWS, NEWEST 'updated_at' FIRST.  'Store.all' carries the cap and every reader inherits it:  '/api/titles', and through it the dashboard's boxes, counts and reorder body;  '/api/held', per stage;  and '_close_collected', per stage.  A running encode stamps no 'updated_at' while it runs, since its progress lives in memory, so past the cap the Processing tiles are the first rows the dashboard loses.
+A STAGE TRANSITION IS ONE TRANSACTION.  'Store.advance' writes the row and its history lines together, 'notes' being lines ahead of the stage's own, so a hold lands its moved path, its reasons and its history at once.  'state.db' runs WAL with 'synchronous=NORMAL', which syncs the disk at a checkpoint and not at every commit:  a host power loss can drop the last commits and leave a row a step behind its files, and cannot corrupt the store;  a process crash loses nothing.
+
+EVERY LIST READ OF THE STORE IS CAPPED AT 1000 ROWS, NEWEST 'updated_at' FIRST.  '/api/titles' reads light rows, without the probe, the comparison tables, the candidates and the output probe, which the detail endpoint carries;  'comparison' and 'sibling_comparison' are true on a light row that has one.  'Store.all' carries the cap and every reader inherits it:  '/api/titles', and through it the dashboard's boxes, counts and reorder body;  '/api/held', per stage;  and '_close_collected', per stage.  A running encode stamps no 'updated_at' while it runs, since its progress lives in memory, so past the cap the Processing tiles are the first rows the dashboard loses.
 
 THE THREE ASSESSMENT STAGES RUN THROUGH BEFORE ANYTHING HOLDS.  SCREENED, IDENTIFIED and COMPARED are read-only, so a failure in one records its reasons and the next still runs, and the title holds once with everything the three found;  a clear comparison loss quarantines immediately.  STAGED, REMUXED and ENCODING cost hours and disk, so they are not run speculatively, and a title can hold a second time at READY or VERIFIED.
 
 PUBLISHED IS THE END OF THE PIPELINE FOR A PERSON;  CLEANUP IS HOUSEKEEPING, and a CLEANUP failure must never present a published title as failed.  'state.COMPLETE' is the pair, and the dashboard reads it as one figure.
 
-A TITLE IS IN THE PIPELINE UNTIL IT IS PROMOTED, AND THE WATCHER NEVER RECYCLES A ROW THAT IS.  'state.in_pipeline' is true for every stage but QUARANTINED, with three readers:  'report.import_state', 'orchestrator.import_finding' and the reappearance branch in 'orchestrator.scan'.  A path whose row is published and not yet promoted is skipped with one log line;  Forget reopens it.
+A TITLE IS IN THE PIPELINE UNTIL IT IS PROMOTED, AND THE WATCHER NEVER RECYCLES A ROW THAT IS.  'state.in_pipeline' is true for every stage but QUARANTINED, with three readers:  'report.import_state', 'repair.RepairCopies.start' and the reappearance branch in 'orchestrator.scan'.  A path whose row is published and not yet promoted is skipped with one log line;  Forget reopens it.
 
 A ROW'S SOURCE PATH FOLLOWS ITS FILE.  'source_path' is unique across rows, so a row must never claim a path its file has left:  '_quarantine' and '_retire' set it to the quarantine destination beside 'quarantine_path'.  A later title can then be held to, or released to, a name an earlier one used, and a new file at a quarantined or retired title's old path is a new row;  the reappearance branch meets only a row whose file is still at that path, a DRY_RUN quarantine or a failed retire.
 
@@ -180,11 +187,19 @@ A ROW LEAVES READY TO PROMOTE WHEN ITS OUTPUT LEAVES 'complete/', AND LEAVES QUA
 
 PROGRESS IS COUNTED IN ITS OWN UNIT, NEVER A PERCENTAGE FROM A PROXY.  Since ffmpeg 7.0 the progress 'out_time' is the lowest last-muxed timestamp across the output streams, so a copied forced subtitle track parks it at its last cue.  'orchestrator._progress_handler' reads 'frame=' against 'probe.total_frames', the video track's 'NUMBER_OF_FRAMES' or duration times frame rate;  the row carries 'frame', 'total_frames', 'fps' and 'eta_s', and the tile reads 'x / y frames'.  The repair copy reports 'copied_bytes' against 'total_bytes'.  A title a worker is running carries a live phase in '_progress' from 'Orchestrator._phase', and 'webui.annotate' shows it as 'display_stage' in place of the stored stage, which names the last step completed;  a copy's progress is the size of the growing file against the source.
 
-THE TAG BLOCK IS WRITTEN TWICE, BEFORE AND AFTER THE ENCODE.  ffmpeg's Matroska demuxer renders a targeted tag into the global metadata dict as 'TARGETTYPE/NAME' and the muxer writes it back untargeted, so '-map_metadata 0' flattens a correct block into the defect section 12 describes.  The pre-encode write and its readiness gate stop a title before it costs encoder time;  the post-encode write makes the published file correct, and readiness runs again inside VERIFIED.  'tags.carry_forward' reads the pre-encode file and skips any name containing a slash.
+THE TWO PATHS OUT OF ROUTED SHARE NOTHING BEFORE VERIFIED.  A passthrough title is staged, flag-repaired, tagged and checked at READY, because every one of those steps acts on the work file its one write produced.  An encode-bound title has no work file until the encoder has run, since a pre-encode copy would be a second write on the encode mount:  it goes from ROUTED to ENCODING, and what READY checks is checked inside VERIFIED, after the encoder time is spent.  The one check that would otherwise fall between the two, a Dolby Vision RPU with no container record, is made at routing from the PROBED probe, per section 18.
 
-TWO ORDERINGS ARE LOAD BEARING.  IDENTIFICATION AND THE COMPARISON HAPPEN BEFORE ANY ENCODE, so a title that cannot be identified or that clearly loses costs no encoder time.  THE LANGUAGE STRIP RUNS BEFORE THE ENCODE, because the encoder maps every audio track.
+THE TAG BLOCK OF AN ENCODE IS WRITTEN ONCE, AFTER IT.  ffmpeg's Matroska demuxer renders a targeted tag into the global metadata dict as 'TARGETTYPE/NAME' and the muxer writes it back untargeted, so '-map_metadata 0' flattens a correct block into the defect section 12 describes, and any block written before the encode is undone by it.  'tags.carry_forward' reads the scraped tags from the encoded output and skips any name containing a slash, which is every flattened one.
 
-'/media/import' is the only watched entry point.  A file must be size-stable across two polls AND untouched for 'mtime_quiet' seconds;  files ending in '.part' and files beginning with a dot are ignored.  At the defaults of 30 and 15 a finished copy is detected 30 to 45 seconds after its last write;  a transfer paused longer produces a truncated file that fails ffprobe or the standards gate and holds.
+ONE MKVPROPEDIT RUN FINISHES A FILE.  'tags.write_tags' carries the track flag edits of 'media.flag_edit_args', the tag block, the segment title and a trailing '--add-track-statistics-tags' in one invocation, since each statistics pass is a full read of the file.  It re-checks the byte-sum ratio afterwards and runs the statistics alone once more when it comes back zero, per section 12.
+
+TWO ORDERINGS ARE LOAD BEARING.  IDENTIFICATION AND THE COMPARISON HAPPEN BEFORE ANY ENCODE, so a title that cannot be identified or that clearly loses costs no encoder time.  THE LANGUAGE POLICY IS APPLIED IN THE SAME PASS THAT WRITES THE FILE:  'media.stream_selection' maps only the kept-language audio and subtitle tracks, for the container conversion and for the encode alike, because a track the command does not map is never written.
+
+'/media/import' is the only watched entry point.  A file must be size-stable across two polls AND untouched for 'mtime_quiet' seconds;  files ending in '.part' and files beginning with a dot are ignored.  A stable file whose extension is in 'probe.VIDEO_EXTENSIONS' ('.mkv .mp4 .m4v .avi .ts .m2ts .mov .wmv') becomes a title.
+
+EVERY OTHER STABLE FILE IN 'import/' GOES TO QUARANTINE AT ONCE.  Nothing reads an '.nfo', an external subtitle or artwork, and a folder holding one is never empty, so 'prune_empty_folders' could not remove it once its title had left.  'orchestrator._quarantine_leftover' moves the file to 'complete/.quarantine' at its path relative to 'import/' ('paths.leftover_path') and prunes the folder.  The stability test is the video's own, because a file moved while its copy is still running breaks that copy;  a partial download left quiet under a name that is neither '.part' nor dotted is therefore quarantined as it stands.  Under DRY_RUN nothing moves.
+
+'encode.job' IS THE ONE NON-VIDEO FILE THE PIPELINE READS, AND ITS VALUES LIVE ON THE ROW.  'orchestrator._override' parses a sidecar beside the source into the row's 'override' whenever one is there, at detection and again at routing and encoding, and returns the stored values when it is not, so the overrides hold across every hold, retry and force.  The file is left alone while its folder holds a video or a '.part', and is quarantined like any other file once it does not.  'reset_for_reimport' clears the stored values.  At the defaults of 30 and 15 a finished copy is detected 30 to 45 seconds after its last write;  a transfer paused longer produces a truncated file that fails ffprobe or the standards gate and holds.
 
 'poll_interval' IS BELOW 'mtime_quiet', ENFORCED.  The size condition compares against a size recorded by a PREVIOUS poll, so the quiet window has to contain at least one poll.  'Settings.update' refuses a batch that would put the poll at or above the quiet window.
 
@@ -226,10 +241,11 @@ A HOLD MOVES THE FILE, AND SO DOES EVERY EXIT FROM HOLD.  'orchestrator._hold' i
 
 A RETRY HOLD IS THE ONLY HOLD THAT RELEASES ITSELF.  'Store.hold_for_retry' writes 'retry_after' and counts 'attempts', and 'due_for_retry' releases any HELD row whose 'retry_after' has passed.  'Store.hold' therefore clears 'retry_after', so the give-up hold and every gate hold wait for the operator, and Retry, Force and Identify reset both fields.
 
-THE OVERRIDE CLEARS EVERY GATE IT CAN REACH, AND A HELD TITLE STATES EVERY REASON IT WAS HELD.  Every gate evaluates in full and collects its verdicts, and 'overridden' is read at six gates:
+THE OVERRIDE CLEARS EVERY GATE IT CAN REACH, AND A HELD TITLE STATES EVERY REASON IT WAS HELD.  Every gate evaluates in full and collects its verdicts, and 'overridden' is read at seven gates:
 
 ```
 _screen     standards bypassed
+_route      an encode-bound title whose Dolby Vision RPU has no container record proceeds, noted on the decision
 _compare    comparison bypassed, including a clear LOSS, and the in-flight sibling hold with it
 _ready      proceeds, the readiness problems recorded in the stage history
 _verify     proceeds, the verification problems recorded in the stage history
@@ -247,7 +263,7 @@ The letterbox check is cheap-first:  only a 16:9 or 4:3 display aspect can hide 
 
 Runs after identification and before any encode.  EVERY GATE IS EVALUATED AND THE VOTES ARE TALLIED.  The first difference does not decide.
 
-THE INCUMBENT IS LOOKED FOR IN 'complete/' FIRST, THEN IN THE LIBRARY, AND EVERY ONE FOUND IS COMPARED.  A file in 'complete/' is the operator's next promotion and so the best known copy;  'orchestrator._find_incumbents' scans both roots through the same folder match and records which root and route matched, and '_compare' runs the gates against each in that order.  A loss to either quarantines;  an inconclusive verdict against either holds;  a win against every one proceeds, and a win against a 'complete/' file is recorded in the row's 'supersedes' so '_publish' retires that file to '.quarantine' before taking its name, per section 2.  The library's absence is one route line in the COMPARED detail, not a skipped comparison.
+THE INCUMBENT IS LOOKED FOR IN 'complete/' FIRST, THEN IN THE LIBRARY, AND EVERY ONE FOUND IS COMPARED.  A file in 'complete/' is the operator's next promotion and so the best known copy;  'incumbent.find' scans both roots through the same folder match and records which root and route matched, and '_compare' runs the gates against each in that order.  A loss to either quarantines;  an inconclusive verdict against either holds;  a win against every one proceeds, and a win against a 'complete/' file is recorded in the row's 'supersedes' so '_publish' retires that file to '.quarantine' before taking its name, per section 2.  The library's absence is one route line in the COMPARED detail, not a skipped comparison.
 
 A SAME-IDENTITY ARRIVAL STILL IN THE PIPELINE HOLDS THE LATER ONE, WITH BOTH TABLES ON IT.  After the incumbent loop, 'Store.sibling_in_flight' looks for another row of the same identity, 'tmdb' for a movie, 'tvdb', season and an overlapping episode range for television, that is neither complete nor quarantined and is either lower in id, or higher in id and already past COMPARED.  The incumbent comparison has already run in full by then, so a sibling arrival that clearly loses to 'complete/' or the library quarantines like any other, an inconclusive verdict is collected, and a win over a 'complete/' file is in 'supersedes'.  Found, '_compare_sibling' runs the gates source against source, stores the table as 'sibling_comparison' (the Compare sibling button), and the title holds naming the sibling, its stage and the pair verdict beside whatever the incumbent loop collected.  THE PAIR VERDICT IS INFORMATIONAL:  a pair loss never quarantines;  the operator settles the pair.  Retry re-runs it once the sibling is in 'complete/', where the rule above applies, and every run regenerates both tables.  The lowest-id sibling is the one compared, so three arrivals settle pairwise in id order, each Retry one step down the chain.  The pair table lands on the later arrival only:  the earlier reached COMPARED before the later was past it and saw no sibling.  The two-sided test means that of a pair assessed at once exactly one proceeds whatever the interleaving;  the residual, both crossing COMPARED in the same instant, still lands on the PUBLISHED collision hold.  Edition is not part of the key.  A manual identity with no id has no key and is not checked.  Skipped, like the comparison, when the title is overridden.
 
@@ -463,17 +479,17 @@ THE EPISODE CATALOGUE IS ONE '/tv/<id>/season/<n>' CALL PER SEASON THE SERIES RE
 
 ### Finding the incumbent, in complete/ and in the library
 
-A MOVIE INCUMBENT IS THE SAME CUT, OR THE PLAIN FILE A CLAIMED EDITION IS CHECKED AGAINST.  'orchestrator._movie_file' picks the file inside a matched folder by the identity's edition;  an edition with no matching file gets the folder's plain file flagged as the other cut, and section 10's runtime check decides whether the pair is compared.  A plain arrival against a folder holding only editions returns no incumbent with the reason in the COMPARED detail:  only a claimed label is the unreliable input.
+A MOVIE INCUMBENT IS THE SAME CUT, OR THE PLAIN FILE A CLAIMED EDITION IS CHECKED AGAINST.  'incumbent._movie_file' picks the file inside a matched folder by the identity's edition;  an edition with no matching file gets the folder's plain file flagged as the other cut, and section 10's runtime check decides whether the pair is compared.  A plain arrival against a folder holding only editions returns no incumbent with the reason in the COMPARED detail:  only a claimed label is the unreliable input.
 
 THE LOOKUP KEYS ON THE PROVIDER ID, NOT ON THE TITLE.  Section 10 puts '[tmdbid-N]', '[imdbid-ttN]' and '[tvdbid-N]' into every library folder name, so an ID match is exact and survives any drift between a stored folder name and the current transform.  When both sides carry a TMDB id, that id alone decides;  otherwise any id both sides carry decides.  The transformed-name prefix match, 'Title (Year)' or 'Show (Year)', is the fallback, never takes a folder whose ids conflict, since two titles can share a name, and the route that matched is recorded in the stage detail.
 
-AN EPISODE INCUMBENT IS MATCHED ON ITS PARSED CODE, NEVER ON A SUBSTRING, since 'S01E10' sits inside 'S01E100'.  'orchestrator._episode_file' reads each file's code with 'episodes.parse_filename', skipping a weak number, and takes the file whose range equals the arrival's, otherwise the first whose range overlaps it, so a range file is the incumbent of either of its episodes.
+AN EPISODE INCUMBENT IS MATCHED ON ITS PARSED CODE, NEVER ON A SUBSTRING, since 'S01E10' sits inside 'S01E100'.  'incumbent._episode_file' reads each file's code with 'episodes.parse_filename', skipping a weak number, and takes the file whose range equals the arrival's, otherwise the first whose range overlaps it, so a range file is the incumbent of either of its episodes.
 
 A MISS AND A GENUINELY NEW TITLE MUST NOT LOG THE SAME SENTENCE.  The COMPARED detail separates the outcomes per root, 'complete' and 'library':  not mounted, a folder count scanned with nothing matched, a match by provider ID, and a match by folder name.
 
 ### Cover art
 
-THE POSTER IS THE RECORD'S 'poster_path' UNDER 'https://image.tmdb.org/t/p/original'.  'provider.poster' reads it from the same record call the identification made, a cache hit.
+THE POSTER IS THE RECORD'S 'poster_path' UNDER 'https://image.tmdb.org/t/p/w342'.  A dashboard tile renders about 165 px wide, which 342 px covers on a 2x display, and the original is megabytes per tile.  'provider.poster' reads it from the same record call the identification made, a cache hit.
 
 TWO TRAPS IN SERVING IT, BOTH IN 'webui'.  'ProviderClient.fetch' CANNOT CARRY IMAGE BYTES, since it ends in 'response.read().decode("utf-8", "replace")';  posters use 'webui.fetch_poster_bytes'.  THE POSTER FETCH MUST NOT SHARE THE PROVIDER THROTTLE:  'fetch' calls '_wait' against one shared timestamp, and posters come from an image CDN.
 
@@ -481,7 +497,7 @@ Posters are cached under 'config/cache/posters' keyed by a hash of the URL and s
 
 ### Caching
 
-Lookups are cached on disk under 'config/cache'.  EVERY HTTP 200 IS CACHED WITHOUT EXPIRY, AND AN EMPTY SEARCH RESULT IS A 200, so a title held for "could not be resolved" would hold again identically.  A hold therefore never rests on a cached answer:  a title that does not resolve is identified once more inside 'Client.fresh', a thread-local context the orchestrator enters around 'provider.identify', before it holds, and the best match is built inside it too.  Retry on any other hold runs its identification the same way, and counts as the fresh pass.  The fresh answers overwrite the cache.  INTERNET ACCESS IS REQUIRED:  a provider that cannot be reached raises ProviderError, treated as transient, retried five times over roughly 62 minutes with exponential backoff, then held with the reason written.
+Lookups are cached on disk under 'config/cache'.  EVERY HTTP 200 IS CACHED WITHOUT EXPIRY, AND AN EMPTY SEARCH RESULT IS A 200, so a title held for "could not be resolved" would hold again identically.  A hold therefore never rests on a cached answer:  a title that does not resolve is identified once more inside 'Client.fresh', a thread-local context the orchestrator enters around 'provider.identify', before it holds, and the best match is built inside it too.  Retry on any other hold runs its identification the same way, and counts as the fresh pass.  A fresh answer replaces the cached one;  'Client._cache_put' leaves the file alone when the answer is identical to it.  INTERNET ACCESS IS REQUIRED:  a provider that cannot be reached raises ProviderError, treated as transient, retried five times over roughly 62 minutes with exponential backoff, then held with the reason written.
 
 THE EPISODE CATALOGUE IS READ AGAIN BEFORE NUMBERING DECIDES.  A cached season never gains an episode and never loses a placeholder title.  When no title matches, 'Provider._refreshed_catalogue' fetches the series record inside 'Client.fresh', then every season whose episode count differs from the cached catalogue's and the season the file names, and the match runs once more on the result.  Skipped when the identification is already a fresh pass.
 
@@ -585,13 +601,13 @@ THE REPAIR IS A HEADER EDIT ON THE REMUX PATH.  'media.repair_hdr_declaration' r
 
 NEITHER REMUX PATH LOSES THE DECLARATION AND NEITHER CREATES ONE.  mkvmerge ('strip_foreign') and 'ffmpeg -c copy' (the container conversion) both preserve the Colour element and leave an absent one absent.  The passthrough path is therefore the only place the repair is needed;  an encode heals the container by itself, because ffmpeg's HEVC decoder exports the SEI as side data and the muxer writes the container element from it.
 
-THE GATE FAILS ON LOSS, NEVER ON ABSENCE.  'tags.check_hdr' runs inside 'readiness' at READY and again at VERIFIED, with the PROBED probe as its baseline.  A declaration the source carried on either surface that the output's container lacks is a hold, and so is a colour tag that changed.  A declaration the output gained is fine.
+THE GATE FAILS ON LOSS, NEVER ON ABSENCE.  'tags.check_hdr' runs inside 'readiness', at READY on the passthrough path and at VERIFIED on both, with the PROBED probe as its baseline.  A declaration the source carried on either surface that the output's container lacks is a hold, and so is a colour tag that changed.  A declaration the output gained is fine.
 
 ### Statistics
 
 Every file carries per-track BPS, DURATION, NUMBER_OF_FRAMES and NUMBER_OF_BYTES, written with '--add-track-statistics-tags' and READ BACK by comparison gate 6.
 
-USE '--tags global:' AND NEVER '--tags all:', which replaces every tag and destroys per-track statistics.  The global: form replaces only untargeted tags, BUT NOT UNIVERSALLY:  some files store statistics as global tags and those ARE destroyed.  ALWAYS re-check the byte-sum ratio after writing global tags and re-run '--add-track-statistics-tags' where it comes back zero;  'tags.refresh_statistics' does this and returns the ratio.  A trailing '--add-track-statistics-tags' is REQUIRED after any container conversion, after mkvpropedit-only edits, and after an encode.
+USE '--tags global:' AND NEVER '--tags all:', which replaces every tag and destroys per-track statistics.  The global: form replaces only untargeted tags, BUT NOT UNIVERSALLY:  some files store statistics as global tags and those ARE destroyed.  ALWAYS re-check the byte-sum ratio after writing global tags and re-run '--add-track-statistics-tags' where it comes back zero;  'tags.write_tags' does this after its one invocation and returns the ratio.  A trailing '--add-track-statistics-tags' is REQUIRED after any container conversion, after mkvpropedit-only edits, and after an encode.
 
 ## 13.  Tracks:  flags and language policy
 
@@ -609,7 +625,9 @@ English only.  Non-English audio and subtitle tracks are dropped at ingest.
 keep_langs = eng en und
 ```
 
-THE LIST IS ONE SETTING WITH FOUR READERS.  'probe.probe' counts foreign tracks with it, 'standards.screen' requires an audio track in it, 'media.strip_foreign' drops what is not in it, and 'tags.readiness' fails a track outside it;  each takes 'keep_langs' as a parameter and the orchestrator and the auditor pass the same value.  The module constants are its default.
+THE LIST IS ONE SETTING WITH FIVE READERS.  'probe.probe' counts foreign tracks with it, 'standards.screen' requires an audio track in it, 'media.strip_foreign' and 'media.stream_selection' drop what is not in it, and 'tags.readiness' fails a track outside it;  each takes 'keep_langs' as a parameter and the orchestrator and the auditor pass the same value.  Its default is 'probe.KEEP_LANGS', the one definition.
+
+THE TWO DROPS READ THE LANGUAGE FROM DIFFERENT TOOLS.  'strip_foreign' reads mkvmerge's track language on a Matroska file;  'stream_selection' reads ffprobe's stream tag, the one the probe counted, for a conversion and for an encode.  A converted file is read once more by 'strip_foreign', a header read that writes only when the two disagree.
 
 VIDEO TRACK LANGUAGE IS 'eng', not 'und'.  The one exception is cover art:  a V_MJPEG track is a poster, not video, and stays 'und'.
 
@@ -619,7 +637,7 @@ THE PURPOSE IS CONVENIENCE, NOT DISK SPACE.  Do not report bytes saved;  report 
 
 TRAP:  an untagged foreign track survives, because untagged maps to 'und' and 'und' is kept.
 
-TRAP:  the policy covers audio and subtitles equally.  'media.strip_foreign' keys on track type and language, so both are treated identically by construction.
+TRAP:  the policy covers audio and subtitles equally.  'media.strip_foreign' and 'media.stream_selection' each key on track type and language, so both are treated identically by construction.
 
 A LANGUAGE STRIP CAN MAKE A FILE LARGER.  ffmpeg '-c copy' writes zlib-compressed PGS subtitles back uncompressed.  A file that grew is NOT a failed remux and is not a finding.
 
@@ -700,7 +718,7 @@ BEFORE FLIPPING THE AV1 DEFAULT, run a calibration batch and score against the S
 
 The grain signal cannot come from a hand-written sidecar, because in an automatic chain nobody writes one.  Measured instead:  a 20 second sample from the middle of the file, encoded twice at a fixed CRF, once clean and once through a light 'hqdn3d' denoise;  a grainy source shows a large size delta, and the ratio is logged.  'grain_threshold' tunes it, per kind;  the sample length, position and the probe's own CRF and preset are settings on the Probes group.
 
-THE PROBE RUNS AT ROUTING, ON THE SOURCE, ONE AT A TIME.  Its scratch directory is 'encode/.probe/<title_id>', removed afterwards and swept at startup as ownerless.  Probes are serialised on a semaphore of one.  A sidecar 'film=' skips it, as does DRY_RUN.
+THE PROBE RUNS AT ROUTING, ON THE SOURCE, ONE AT A TIME.  Its scratch directory is 'encode/.probe/<title_id>', removed afterwards and swept at startup as ownerless.  Probes are serialised on a semaphore of one.  A sidecar 'film=' skips it, as does DRY_RUN.  When the grain probe and the field probe both run, 'media.sample_probes' decodes the sample once and splits it three ways, the two sample encodes and 'idet';  either alone runs as its own command.
 
 An 'encode.job' sidecar beside the source overrides the probe and wins:
 
@@ -716,7 +734,7 @@ fields=telecine         skip the field probe;  progressive, interlaced or teleci
 
 THE ENCODER IS NEVER HANDED FIELDS AS FRAMES.  Every encoder-bound title is classified at routing and the command carries a filter when it needs one.
 
-THE PROBE IS 'idet' OVER THE GRAIN SAMPLE.  'media.field_probe' decodes the same 20 s at 45 percent, video only, through 'idet', and reads the multi-frame and repeated-field counts:
+THE PROBE IS 'idet' OVER THE GRAIN SAMPLE.  The same 20 s at 45 percent, video only, goes through 'idet', and 'media._field_result' reads the multi-frame and repeated-field counts:
 
 ```
 telecine     repeated fields (top + bottom) at 10 percent or more of frames
@@ -742,7 +760,7 @@ ACCEPTED LIMITATION:  a mixed episode classifies on one 20 s sample, so a film-a
 
 ### Traps in the command shapes
 
-MAPPING.  Explicit maps, never '-map 0', which hands a V_MJPEG cover-art track to the video encoder.  Use '-map 0:v:0 -map 0:a -map 0:s? -map 0:t? -map_chapters 0'.
+MAPPING.  Explicit maps, never '-map 0', which hands a V_MJPEG cover-art track to the video encoder.  The command maps the probed video stream by its index, then each kept-language audio and subtitle stream by its index from 'media.stream_selection', then '-map 0:t? -map_chapters 0'.  The encoder reads the source container directly, so a subtitle is copied from a Matroska source and takes section 15's per-stream codec from any other, and an AVI input carries '-fflags +genpts'.  The AVI path is unmeasured.
 
 THE SDR STAMP IS A VALUE, NOT A FLAG.  An untagged SDR source is stamped smpte170m only when it is SD;  an untagged HD source is stamped bt709, because a 601 matrix on a 1080p master shifts every saturated colour.  SD is 'encode.is_sd', the predicate router gate 2 uses.
 
@@ -762,7 +780,9 @@ Old Xvid and DivX AVI rips often need '-fflags +genpts -bsf:v mpeg4_unpack_bfram
 
 ffmpeg cannot infer a container from a temp extension like 'file.mkv.part' and fails at muxer init.  ALWAYS PASS '-f matroska' EXPLICITLY when writing to a temp name;  without it the remux silently falls through to a fallback while per-file verification still passes.
 
-mkvmerge silently makes a muxed-in sidecar subtitle the default track.  After any sidecar mux, clear the flag explicitly.
+NO EXTERNAL SUBTITLE IS MUXED IN.  A subtitle file beside an arrival is a non-video file and goes to quarantine under section 6.
+
+THE CONVERSION DROPS THE FOREIGN TRACKS ITSELF.  'media.to_matroska' maps the video streams and only the kept-language audio and subtitle streams of 'media.stream_selection', so a file that needs a conversion and a strip is written once.
 
 A REMUX INHERITS THE SOURCE CONTAINER'S TITLE.  Set the segment Info title explicitly after any remux.
 
@@ -781,7 +801,7 @@ Letterboxing            metadata first, cropdetect only on real candidates
 
 TRAP:  COMPARE VIDEO STREAM DURATION, NOT CONTAINER DURATION.  After a language strip the container figure can drop by minutes with nothing lost, because the longest stream was a removed subtitle track.
 
-WHAT 'orchestrator._verify' ACTUALLY RUNS:  video stream duration, video packet count in against out, the statistics byte-sum ratio, and the readiness check, which carries the structural tag test, the HDR invariant from section 12 and the subtitle set.  'tags.check_subtitles' takes the PROBED subtitle list as its baseline and fails when a kept-language (language, forced) pair the source carried is missing from the output, at READY and again at VERIFIED, the baseline counting a track forced by flag or name and the output by flag only, per section 13;  a track the output gained is fine.  The full decode scan is deliberately NOT implemented:  it costs a complete read of the output per title, and an encode preserves the video packet count exactly, which is why that check is an equality rather than a tolerance.
+WHAT 'orchestrator._verify' ACTUALLY RUNS:  video stream duration, video packet count in against out, the chapter count against the PROBED probe's, the statistics byte-sum ratio, and the readiness check, which carries the structural tag test, the HDR invariant from section 12 and the subtitle set.  'tags.check_subtitles' takes the PROBED subtitle list as its baseline and fails when a kept-language (language, forced) pair the source carried is missing from the output, at READY on the passthrough path and at VERIFIED on both, the baseline counting a track forced by flag or name and the output by flag only, per section 13;  a track the output gained is fine.  The 'in' side of both counts is the source in 'import/', so on either path the one comparison covers the conversion, the strip and the encode together.  The output is probed once and that probe serves readiness and the output measurement.  The full decode scan is deliberately NOT implemented:  it costs a complete read of the output per title, and an encode preserves the video packet count exactly, which is why that check is an equality rather than a tolerance.
 
 TRAP:  a decode scan does NOT catch dropped audio.  Surviving packets are valid and there is simply a hole in the timeline.
 
@@ -852,7 +872,7 @@ Files carrying Dolby Vision survive a '-c copy' remux intact, including the DOVI
 
 A DV title is NEVER AV1-encoded, and in practice is never encoded at all;  section 14 records gate 1 passing it through, gate 3 as the backstop, and the '-dolbyvision 1' mechanism should one reach the encoder.  No extraction tool is in the image and none is needed.
 
-Detection is from the v:0 side data list, reading dv_profile and rpu_present_flag.  That is the CONTAINER's DOVI configuration record.  The probe also notes an RPU in the bitstream, and a file carrying one with no container record is held rather than repaired, because a header edit cannot write that record.  Plain HDR10 with no RPU is not Dolby Vision and encodes normally; AV1 carries HDR10 static metadata correctly.
+Detection is from the v:0 side data list, reading dv_profile and rpu_present_flag.  That is the CONTAINER's DOVI configuration record.  The probe also notes an RPU in the bitstream, and a file carrying one with no container record is held rather than repaired, because a header edit cannot write that record:  a passthrough title at READY, through 'tags.check_hdr', and an encode-bound title at routing, through 'orchestrator._dolby_vision_record', since an encode of it would run as plain HDR10 and drop the RPU.  Plain HDR10 with no RPU is not Dolby Vision and encodes normally; AV1 carries HDR10 static metadata correctly.
 
 ## 19.  Single instance, locking and concurrency
 
@@ -862,7 +882,7 @@ flock rather than a PID file, because the kernel releases it when the holder die
 
 The wait is interruptible.  SIGNAL HANDLERS ARE INSTALLED BEFORE THE LOCK IS ATTEMPTED;  registered later, a stop during startup has no handler and sits until SIGKILL.
 
-A JOB DIRECTORY IS LIVE ONLY WHILE A WORKER HOLDS IT.  '_work' adds its job id to 'orchestrator._jobs' before staging and removes it however it returns, and nothing reads a job directory across runs, since every run re-stages from the source.  'reclaim_jobs' removes every other entry in the encode area at startup, '.probe' included, and every 'job_reclaim_interval' seconds after, '.probe' excepted:  it renames the directory to '.reclaim-<name>' under the registry lock, so a Retry reusing the row's job id cannot race the delete, then removes it outside the lock and logs its size.  A PID is not an owner inside a container, because the supervisor's PID repeats on every start.  Under DRY_RUN nothing is removed.
+A JOB DIRECTORY IS LIVE ONLY WHILE A WORKER HOLDS IT.  '_work' adds its job id to 'orchestrator._jobs' before anything is written and removes it however it returns, and nothing reads a job directory across runs, since every run starts again from the source.  'reclaim_jobs' removes every other entry in the encode area at startup, '.probe' included, and every 'job_reclaim_interval' seconds after, '.probe' excepted:  it renames the directory to '.reclaim-<name>' under the registry lock, so a Retry reusing the row's job id cannot race the delete, then removes it outside the lock and logs its size.  A PID is not an owner inside a container, because the supervisor's PID repeats on every start.  Under DRY_RUN nothing is removed.
 
 ENCODES RUN UNDER A TRACKED SUBPROCESS AND ARE TERMINATED ON SHUTDOWN.  Otherwise the supervisor exits while ffmpeg keeps running, reparented to the init process and still writing into the encode area.
 
@@ -895,7 +915,7 @@ A POLL THAT FINDS NOTHING NEW IS NOT AN ACTION.  The watcher's 'already claims t
 
 CONFIG RESOLUTION IS LOGGED BY 'main', NOT BY 'config'.  'Config' is constructed before logging is set up, so it records where each variable came from and 'main' prints that at debug once handlers exist.
 
-THE SETTINGS BANNER FOLLOWS THE CONFIG BANNER, AT INFO:  one 'setting' line per storage key with a '*' on a stored value.  Every operator change logs the key with its old and new value, and 'pools retargeted' names the three targets after a slot change.
+THE SETTINGS BANNER FOLLOWS THE CONFIG BANNER:  one 'setting' line per storage key, a stored value at info with a '*' and a default at debug, since the registry carries a standard and an ignore flag for every report column.  Every operator change logs the key with its old and new value, and 'pools retargeted' names the three targets after a slot change.
 
 ## 21.  Scripting rules and traps
 
@@ -927,9 +947,9 @@ DOCKER IGNORE PATTERNS ARE PATH-PREFIX MATCHED FROM THE CONTEXT ROOT, NOT gitign
 
 Base 'alpine:latest'.  The image installs GNU 'coreutils', 'findutils' and 'bash', so nothing in the tooling meets busybox.
 
-Packages:  ffmpeg, mkvtoolnix, python3, py3-argon2-cffi, py3-qrcode, bash, coreutils, findutils, jq, ca-certificates, tini, su-exec, shadow, libcap, libcap-utils, libva, libva-utils, intel-media-driver, libvpl, onevpl-intel-gpu.  All Alpine packages;  nothing from PyPI.  'py3-qrcode' depends on 'py3-pillow' at the package level;  the SVG path the code uses never imports it.
+Packages:  ffmpeg, mkvtoolnix, python3, py3-argon2-cffi, py3-qrcode, bash, coreutils, findutils, jq, ca-certificates, openssl, tini, su-exec, shadow, libcap, libcap-utils, libva, libva-utils, intel-media-driver, libvpl, onevpl-intel-gpu.  All Alpine packages;  nothing from PyPI.  'py3-qrcode' depends on 'py3-pillow' at the package level;  the SVG path the code uses never imports it.
 
-'su-exec' is the privilege drop;  'shadow' provides 'useradd', 'groupadd' and 'usermod';  'libva-utils' provides 'vainfo';  'libcap-utils' provides 'setcap' at build time.  '/usr/sbin/nologin' is a symlink the build creates, because Alpine's lives at '/sbin/nologin'.  'openssl' is deliberately ABSENT, so that nothing in the image can generate a certificate.
+'su-exec' is the privilege drop;  'shadow' provides 'useradd', 'groupadd' and 'usermod';  'libva-utils' provides 'vainfo';  'libcap-utils' provides 'setcap' at build time.  '/usr/sbin/nologin' is a symlink the build creates, because Alpine's lives at '/sbin/nologin'.  'openssl' is the command-line tool that generates and reads the self-signed certificate of section 25;  the standard library's 'ssl' loads a pair and cannot create one.
 
 musl rather than glibc.  Every heavy operation is a subprocess call into ffmpeg, x265 or mkvtoolnix, all of which Alpine builds against musl routinely;  musl's resolver since 1.2.4 falls back to TCP for large answers, so the provider lookups are not affected.
 
@@ -939,7 +959,7 @@ BINDING 443 AS A NON-ROOT PROCESS.  The build applies 'cap_net_bind_service' to 
 
 The build FAILS if ffmpeg lacks libx265, libsvtav1, av1_qsv or hevc_qsv.  DO NOT DELETE THIS CHECK IF IT FAILS.  The escalation order is av1_vaapi, the same hardware through VAAPI rather than oneVPL, then a pinned ffmpeg from Alpine's edge community repository.  Pick one at build time and record which in an image label; never let the runtime choose.  Alpine's ffmpeg carries all four, so no fallback is in use.
 
-THE GATE ALSO ASSERTS THE LIBX265 WRAPPER HAS '-dolbyvision', per section 14, so the build cannot ship an ffmpeg older than 7.1 claiming otherwise.  AND THAT 'argon2' AND 'qrcode' IMPORT, with argon2id available:  'app/auth.py' imports both at module level, so without them 'import app.main' fails.
+THE GATE ALSO ASSERTS THE LIBX265 WRAPPER HAS '-dolbyvision', per section 14, so the build cannot ship an ffmpeg older than 7.1 claiming otherwise.  AND THAT 'argon2' AND 'qrcode' IMPORT, with argon2id available:  'app/auth.py' imports both at module level, so without them 'import app.main' fails.  AND THAT THE IMAGE'S OPENSSL GENERATES THE SELF-SIGNED PAIR:  after the application is copied in, the build calls 'tls.generate' and 'tls.load' on a throwaway directory, the code path the listener falls back to, so an openssl that rejects those arguments fails the build and not the first start without a mounted certificate.
 
 ### Runtime GPU probe
 
@@ -973,6 +993,8 @@ THE THIRD CHECK EXISTS BECAUSE THE FIRST TWO CANNOT SEE A MISSING CONSTANT.  A n
 
 THE TEST INSTANCE IS WIPED FOR EVERY BUILD.  'state.db' and the queues, 'import/', 'encode/', 'complete/' and '.quarantine/', are cleared before each test build is run, so title ids restart from 1 and everything in 'complete/' is a test artefact that is never promoted.
 
+THE STORE HAS ONE SCHEMA AND NO UPGRADE CODE BEFORE 1.0.0.  'state.SCHEMA' is every table as it stands, and a column is added by editing it, because no 'state.db' outlives a build.  A store written by an earlier build lacks any column added since and fails on the first write to it;  it is wiped, not upgraded.  From 1.0.0 the store carries 'PRAGMA user_version' and a schema change is a numbered step run from the stored version to the code's.
+
 FUNCTIONALITY IS VALIDATED AGAINST A BUILT CONTAINER, BY HAND.  Every case asserts on a file, a filename, a tag block, a track list, an API response, an exit code or a health state;  no case reads a log line, and every case is repeatable from a stated starting state.
 
 THE ROUTER CASES ARE THE HIGHEST RISK.  A misrouted title produces a valid file with the wrong tradeoff and nothing fails.  State the expected gate and encoder per case and read both back from '/api/titles/<id>', corroborated against the output file's codec.  Colour flags, per section 14, are checked on the output file's properties rather than on the command that produced them.
@@ -1005,7 +1027,7 @@ Section 3's rule, stated here as a decision so it does not erode:  every depende
 
 ### The web UI requires a login, over HTTPS only
 
-Section 30 carries the mechanism.  The login is in-app and optional:  the first visit to a fresh store asks whether to require authentication, the answer is a setting, and switching it off opens the dashboard and the API to anyone who can reach the port.  Off is a logged degradation with a header pill, in the shape of DRY_RUN.
+Section 29 carries the mechanism.  The login is in-app and optional:  the first visit to a fresh store asks whether to require authentication, the answer is a setting, and switching it off opens the dashboard and the API to anyone who can reach the port.  Off is a logged degradation with a header pill, in the shape of DRY_RUN.
 
 TLS DOES NOT CHANGE WHO CAN USE THE API.  The listener is HTTPS on 443 with no HTTP listener and no redirect;  TLS buys that the traffic, the password and the session cookie are not readable in transit, and the cookie is marked Secure.
 
@@ -1013,7 +1035,21 @@ THE TLS HANDSHAKE RUNS IN THE REQUEST THREAD, UNDER A TIMEOUT.  A wrapped listen
 
 A HANDLER FAILURE IS A JSON 500 AND A LOGGED TRACEBACK, ON BOTH VERBS.  An exception that leaves 'http.server' closes the connection and prints to stderr, which reaches neither the page nor 'procrustes.log', so 'do_GET' and 'do_POST' each end in a catch-all.  A POST body is read before the session gate, so one over 'MAX_BODY_BYTES' answers 413 unread.
 
-THE CERTIFICATE IS SUPPLIED, NEVER GENERATED.  A missing, unreadable or malformed pair is logged and the supervisor exits non-zero before any listener is created, because a silent downgrade to HTTP would defeat the requirement;  with 'restart: unless-stopped' that is a restart loop, and that is the intended behaviour.
+A MOUNTED CERTIFICATE WINS, AND WITHOUT ONE THE CONTAINER GENERATES ITS OWN.  'tls.resolve' reads 'CERT_DIR':
+
+```
+both named files present       loaded;  a pair that does not load exits non-zero
+exactly one of the two         exits non-zero naming the absent file
+neither, or no CERT_DIR        the self-signed pair under 'MEDIA_CONFIG/tls/', generated first when needed
+```
+
+A SUPPLIED PAIR THAT IS BROKEN IS NEVER REPLACED BY A GENERATED ONE.  Half a pair or a pair that does not load is the operator's certificate gone wrong, and serving a different one in its place would hide that.  The exit happens before any listener is created, because a silent downgrade to HTTP would defeat the requirement;  with 'restart: unless-stopped' that is a restart loop, and that is the intended behaviour.  A generation that fails exits the same way.
+
+THE GENERATED PAIR LIVES IN 'config/' AND IS MADE BY THE DROPPED USER.  'CERT_DIR' is read only when mounted and absent when not, and 'config/' is the persistent mount, so the pair survives a restart and a browser exception stays valid.  'main' resolves it after the instance lock and after 'Layout.ensure', so the files are owned by PUID with the key at 0600.  'tls.generate' runs one 'openssl req -x509':  an ECDSA P-256 key, 397 days, 'subjectAltName' from 'TLS_HOSTNAMES' and 'extendedKeyUsage=serverAuth', written as '.part' and renamed, key first.
+
+IT IS REGENERATED AT STARTUP ONLY, AND ONLY FOR A STATED CAUSE.  'tls._stale' regenerates when a file is absent, when the pair does not load, which covers an interrupted rename, when 'openssl x509 -checkend' says it expires within 30 days, and when its names differ from 'TLS_HOSTNAMES'.  Expiry and names are read back from the certificate itself, so no second record can drift from it.  A regeneration changes the fingerprint a browser has accepted, and a container that runs past the expiry serves the expired certificate until its next start.  'TLS_HOSTNAMES' defaults to 'localhost,127.0.0.1';  the container hostname is left out, since it changes when the container is recreated.
+
+A SELF-SIGNED START IS A LOGGED DEGRADATION WITH NO PILL.  'main' logs two warnings, the directory and the certificate's SHA-256 fingerprint with its expiry, and that is the only record;  the browser's own warning is what the operator sees.
 
 THE CONTAINER DOES NOT VALIDATE THE CERTIFICATE IT IS GIVEN.  Do not add issuer or chain checks:  the operator owns what is mounted, and chain validation would reject a private-CA certificate.  The healthcheck probes '127.0.0.1' with verification disabled, because a certificate issued for the service hostname fails hostname verification against a loopback address, and the probe is testing liveness rather than identity.
 
@@ -1070,13 +1106,15 @@ Repairing a naming finding is the same Import as any other:  rung 1 reads the em
 
 THE AUDIT STORES THE MEASUREMENT, AND THE REPORT JUDGES IT AT READ TIME.  'assess' keeps the probe container summary, the cropdetect result, the tag structure and the statistics ratio in 'measured' beside the check rows;  cropdetect runs through 'media.detect_crop_for' on letterbox candidates only, and a candidate with no bars records 0 px.  'report.build_row' runs 'standards.values' and 'rules.evaluate' over the stored figures with the current settings, so a rule change shows on the next load with no rescan.  'frame_count' is the statistics tag's alone;  the full-decode count is not run.
 
+THE AUDIT'S 'findings' FIGURE IS THE REPORT'S JUDGMENT, NOT THE AUDIT'S.  It is the number of files with a broken rule that is not ignored, 'report.count_broken' over the stored measurements with the current settings, so it equals what the report marks.  'Auditor.broken_count' holds it and recounts after a settings change, a rescan and the end of a pass, and at most once in 'BROKEN_COUNT_INTERVAL' seconds while a pass is measuring, since '/api/status' is polled by every page.  The line the sweep logs per file names what was measured and carries no verdict.
+
 IT IS THROTTLED AND IT SKIPS WHAT HAS NOT CHANGED.  'AUDIT_INTERVAL' seconds between files, default 2.  A 'findings' table in 'state.db' records path, size and mtime for every file assessed, so a repeat pass is mostly 'stat' calls.  A pass restarts 'AUDIT_SWEEP_INTERVAL' seconds after the last one finished, default 3600.  'AUDIT_INTERVAL=0' disables it, and it never starts when no library is mounted.
 
 THE SKIP KEYS ON SIZE, MTIME AND A STORED CONTAINER SUMMARY, SO A CHECK CHANGE NEEDS A WIPE.  A row whose 'measured' lacks 'container' is re-assessed on the next pass;  an unreadable file stores it as None and is skipped like any other.  'Scan for New Content' on the report is 'POST /api/audit' with an empty body, which starts a pass at once.  'Rescan Entire Library', 'POST /api/audit' with '{"rescan": true}', runs 'Auditor.rescan':  the findings table is deleted, a running pass is stopped through the '_restart' event so it does not leave a stat-skippable tail, and the next pass is a first pass by construction.  The wipe takes the repair links with it;  the title rows are untouched.
 
 REPAIR IS BY RUNNING THE FILE THROUGH THE PIPELINE.  A row with a broken repairable rule that is not ignored carries a copy action, 'POST /api/audit/<id>/import', which copies the library file into 'import/', a read of the library and a write under the writable root.  The copy lands as '<name>.part' and is renamed, because the watcher ignores '.part';  it refuses when the root lacks the space, when the name is already in 'import/', or while a title for that file is in the pipeline, per section 6.  The loop still ends by hand.
 
-A COPIED TITLE MUST NOT COMPARE AGAINST ITSELF.  It resolves to the same provider ID as the file it came from, so section 8 would hold it as a no-vote pair.  The finding records the import path, the watcher stores 'origin_path' on the row, and '_find_incumbents' skips that one realpath in either root.  Only the comparison is skipped;  screening and readiness still apply.  This does not use 'overridden', which section 7 makes far broader than this needs.
+A COPIED TITLE MUST NOT COMPARE AGAINST ITSELF.  It resolves to the same provider ID as the file it came from, so section 8 would hold it as a no-vote pair.  The finding records the import path, the watcher stores 'origin_path' on the row, and 'incumbent.find' skips that one realpath in either root.  Only the comparison is skipped;  screening and readiness still apply.  This does not use 'overridden', which section 7 makes far broader than this needs.
 
 A header repair through the pipeline moves a whole file to correct a few hundred bytes of Colour header;  what that buys is a file verified by the same 'readiness' check as any other title.
 
@@ -1094,9 +1132,9 @@ Not in this repository, and adding them needs a decision rather than a commit:
 
 ONE EXCEPTION TO THE PACKAGING RULE, ADDED DELIBERATELY.  The Dockerfile carries 'net.unraid.docker.icon', inert on every other host, because a container with no icon makes the auto-refreshing Unraid Docker page fill the host's '/var/log' tmpfs with errors.  The icon lives at 'media/procrustes.png', a placeholder expected to be replaced.  THE SAME FILE IS THE DASHBOARD FAVICON.  The Dockerfile copies it into 'app/static/' and 'webui' serves it at '/favicon.ico' as 'image/png' with a day of cache;  the page declares it with a 'link rel=icon'.
 
-## 30.  Authentication
+## 29.  Authentication
 
-THE LOGIN IS IN FRONT OF EVERY PAGE AND EVERY API ROUTE BUT FIVE.  'GET /api/health' answers '{ok, version}' for the Docker healthcheck;  'GET /api/login' says whether authentication is on and whether the first account is still to be created;  'POST /api/setup' and 'POST /api/setup/totp' serve the first run;  'POST /api/login' takes credentials.  Everything else answers 401 '{"error": "login required"}' without a valid session, and every page in 'webui.PUBLIC_PAGES' serves 'login.html' in place of itself.  'webui.Handler._user' is the one gate:  the session from the cookie, or the synthetic operator while authentication is off.
+THE LOGIN IS IN FRONT OF EVERY PAGE AND EVERY API ROUTE BUT FIVE.  'GET /api/health' answers '{ok, version}' for the Docker healthcheck;  'GET /api/login' says whether authentication is on and whether the first account is still to be created;  'POST /api/setup' and 'POST /api/setup/totp' serve the first run;  'POST /api/login' takes credentials.  Everything else under '/api/' answers 401 '{"error": "login required"}' without a valid session, and every page in 'webui.PUBLIC_PAGES' serves 'login.html' in place of itself.  The favicon and the two files of 'webui.SHARED_ASSETS' are static and served to anyone.  'webui.Handler._user' is the one gate:  the session from the cookie, or the synthetic operator while authentication is off.
 
 THE FIRST RUN IS ONE STATE, 'auth_enabled' ON WITH NO USER ROW.  The page asks 'Require Authentication?'.  No stores 'auth_enabled' off.  Yes takes a username and a method, Password, OTP/Google Authenticator or MFA with both, enrols the authenticator inline, and 'Auth.setup' verifies every factor the chosen mode needs before the row is written.  'user_create' checks the count inside the store lock, so two first-run posts cannot both succeed.  No account is seeded and no default password exists;  the window before the first answer is open to whoever reaches the port, accepted because a seeded credential would be a wider exposure.
 
@@ -1116,4 +1154,4 @@ EVERY CREDENTIAL CHANGE RE-CHECKS A FACTOR IN THE SAME REQUEST.  Changing the mo
 
 THE SWITCH HAS ONE ROUTE AND TWO DIRECTIONS.  'POST /api/account/auth' is the only writer of 'auth_enabled'.  Off needs a signed-in user and a factor and logs who did it at warning.  On has no precondition:  the response sets no cookie, and the next load is the login form with users present or the first-run page with none.  Sessions are not touched in either direction.  While off, the User Settings page shows the switch and nothing per user, every per-user and user-management endpoint answers 409, the header carries the 'AUTH OFF' pill, Sign out is hidden, and startup logs a warning.
 
-EVERY PAGE REACHES THE LOGIN THROUGH A 401.  Every 'fetch' on the dashboard, the report, both settings pages and User Settings goes through one wrapper that reloads the page on 401, and the reload lands on 'login.html', which sends the browser back to the path it was on.  User Settings is 'account.html' at '/account'.
+EVERY PAGE REACHES THE LOGIN THROUGH A 401.  Every 'fetch' on the dashboard, the report, both settings pages and User Settings goes through one wrapper, 'api' in 'common.js', that reloads the page on 401, and the reload lands on 'login.html', which sends the browser back to the path it was on.  User Settings is 'account.html' at '/account'.

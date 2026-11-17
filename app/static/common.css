@@ -1,0 +1,38 @@
+/*----- Palette */
+:root {
+  --bg: #14161a; --panel: #1c1f26; --line: #2c313b;
+  --ink: #e7eaf0; --dim: #98a2b3; --accent: #6ea8fe;
+  --ok: #4ade80; --warn: #fbbf24; --bad: #f87171;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+       font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, sans-serif;
+       display: flex; flex-direction: column; }
+header { padding: 14px 24px; border-bottom: 1px solid var(--line);
+         display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; flex: 0 0 auto; }
+h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .02em; }
+h1 a { color: inherit; text-decoration: none; }
+h1 span { color: var(--dim); font-weight: 400; }
+.pill { font-size: 12px; padding: 2px 8px; border-radius: 99px;
+        border: 1px solid var(--line); color: var(--dim); }
+.pill.ok { color: var(--ok); border-color: #235b3a; }
+.pill.bad { color: var(--bad); border-color: #5b2323; }
+.pill.warn { color: var(--warn); border-color: #5b4a23; }
+a.pill { text-decoration: none; }
+a.pill.bad:hover { border-color: var(--bad); }
+
+/*----- The header groups and the menu */
+#hdr-right { margin-left: auto; display: flex; align-items: center; gap: 16px; }
+#menu { position: relative; }
+#menu-btn { background: none; border: 1px solid transparent; border-radius: 6px;
+            padding: 3px 5px; color: var(--ink); cursor: pointer; display: flex; }
+#menu-btn:hover, #menu-btn[aria-expanded="true"] { color: var(--accent); border-color: var(--line); }
+#menu-btn svg { width: 26px; height: 26px; display: block; }
+#menu-list { display: none; position: absolute; right: 0; top: calc(100% + 6px); z-index: 20;
+             min-width: 240px; background: var(--panel); border: 1px solid var(--line);
+             border-radius: 8px; padding: 6px 0; box-shadow: 0 8px 24px rgba(0,0,0,.45); }
+#menu-list.open { display: block; }
+#menu-list a { display: block; padding: 7px 14px; font-size: 13px; color: var(--ink);
+               text-decoration: none; }
+#menu-list a:hover { background: #232833; color: var(--accent); }

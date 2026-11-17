@@ -98,6 +98,8 @@ CREATE TABLE IF NOT EXISTS titles (
     show          TEXT,
     season        INTEGER,
     episode       INTEGER,
+    episode_last  INTEGER,
+    queue_order   INTEGER,
     tmdb          TEXT,
     imdb          TEXT,
     tvdb          TEXT,
@@ -118,6 +120,9 @@ CREATE TABLE IF NOT EXISTS titles (
     reasons_json  TEXT,
     candidates_json TEXT,
     pinned_json   TEXT,
+    supersedes_json TEXT,
+    sibling_compare_json TEXT,
+    override_json TEXT,
     attempts      INTEGER NOT NULL DEFAULT 0,
     retry_after   REAL,
     overridden    INTEGER NOT NULL DEFAULT 0,
@@ -147,6 +152,7 @@ CREATE TABLE IF NOT EXISTS findings (
     summary       TEXT,
     import_path   TEXT,
     imported_title_id INTEGER,
+    duration_s    REAL,
     audited_at    REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS findings_import ON findings(import_path);
@@ -179,16 +185,6 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
 """
 
-ADDED_COLUMNS = (
-    ("titles", "candidates_json", "TEXT"),
-    ("titles", "pinned_json", "TEXT"),
-    ("titles", "episode_last", "INTEGER"),
-    ("titles", "supersedes_json", "TEXT"),
-    ("titles", "sibling_compare_json", "TEXT"),
-    ("titles", "queue_order", "INTEGER"),
-    ("findings", "duration_s", "REAL"),
-)
-
 JSON_COLUMNS = {
     "probe": "probe_json",
     "identity": "identity_json",
@@ -200,7 +196,17 @@ JSON_COLUMNS = {
     "pinned": "pinned_json",
     "supersedes": "supersedes_json",
     "sibling_comparison": "sibling_compare_json",
+    "override": "override_json",
 }
+LIST_COLUMNS = ("reasons", "supersedes")
+#----- the columns a light row leaves out;  the two flags say whether a comparison is stored.
+HEAVY_COLUMNS =("probe_json", "compare_json", "output_probe_json", "candidates_json", "sibling_compare_json")
+LIGHT_FLAGS = (
+    "compare_json IS NOT NULL AS has_comparison, "
+    "sibling_compare_json IS NOT NULL AS has_sibling_comparison, "
+)
+KEPT_ON_REIMPORT =("id", "source_path", "stage", "queue_order", "created_at", "updated_at")
+QUEUE_COLUMNS = "id, stage, kind, show, season, episode, queue_order, source_path, decision_json"
 
 
 #----- JSON column helpers
@@ -244,38 +250,37 @@ class Store:
         self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
+        #----- under WAL, NORMAL syncs the disk at a checkpoint and not at every commit.
+        self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.execute("PRAGMA foreign_keys=ON")
+        self._listeners = []
         with self._lock:
             self._db.executescript(SCHEMA)
-            self._add_missing_columns()
             self._db.commit()
-
-    def _add_missing_columns(self):
-        for table, column, declaration in ADDED_COLUMNS:
-            present = {r["name"] for r in self._db.execute("PRAGMA table_info(%s)" % table)}
-            if column not in present:
-                self._db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, declaration))
-                log.info("added column %s.%s", table, column)
+            self._title_columns = [r["name"] for r in self._db.execute("PRAGMA table_info(titles)")]
+        self._light_columns = ", ".join(c for c in self._title_columns if c not in HEAVY_COLUMNS)
 
     def close(self):
         with self._lock:
             self._db.close()
 
+    def on_change(self, listener):
+        self._listeners.append(listener)
+
+    #----- called once the store lock is released, so a listener may read the store.
+    def _changed(self):
+        for listener in self._listeners:
+            listener()
+
     def _row_to_dict(self, row):
         if row is None:
             return None
         d = dict(row)
-        d["probe"] = _unjson(d.pop("probe_json", None))
-        d["identity"] = _unjson(d.pop("identity_json", None))
-        d["decision"] = _unjson(d.pop("decision_json", None))
-        d["comparison"] = _unjson(d.pop("compare_json", None))
-        d["output_probe"] = _unjson(d.pop("output_probe_json", None))
-        d["reasons"] = _unjson(d.pop("reasons_json", None)) or []
-        d["candidates"] = _unjson(d.pop("candidates_json", None))
-        d["pinned"] = _unjson(d.pop("pinned_json", None))
-        d["supersedes"] = _unjson(d.pop("supersedes_json", None)) or []
-        d["sibling_comparison"] = _unjson(d.pop("sibling_compare_json", None))
-        d["overridden"] = bool(d.get("overridden"))
+        for key, column in JSON_COLUMNS.items():
+            value = _unjson(d.pop(column, None))
+            d[key] = (value or []) if key in LIST_COLUMNS else value
+        if "overridden" in d:
+            d["overridden"] = bool(d["overridden"])
         return d
 
     def upsert_source(self, source_path, kind=None):
@@ -349,15 +354,15 @@ class Store:
             cur = self._db.execute("SELECT * FROM titles WHERE %s ORDER BY id LIMIT 1" % where, params)
             return self._row_to_dict(cur.fetchone())
 
-    def by_source(self, source_path):
+    def source_state(self, source_path):
         with self._lock:
-            cur = self._db.execute(
-                "SELECT * FROM titles WHERE source_path = ?", (str(source_path),)
-            )
-            return self._row_to_dict(cur.fetchone())
+            row = self._db.execute(
+                "SELECT id, stage FROM titles WHERE source_path = ?", (str(source_path),)
+            ).fetchone()
+            return dict(row) if row else None
 
-    def all(self, stage=None, limit=1000):
-        query = "SELECT * FROM titles"
+    def all(self, stage=None, limit=1000, light=False):
+        query = "SELECT %s FROM titles" % (LIGHT_FLAGS + self._light_columns if light else "*")
         params = []
         if stage:
             query += " WHERE stage = ?"
@@ -366,7 +371,12 @@ class Store:
         params.append(limit)
         with self._lock:
             cur = self._db.execute(query, params)
-            return [self._row_to_dict(r) for r in cur.fetchall()]
+            rows = [self._row_to_dict(r) for r in cur.fetchall()]
+        if light:
+            for row in rows:
+                row["comparison"] = bool(row.pop("has_comparison")) or None
+                row["sibling_comparison"] = bool(row.pop("has_sibling_comparison")) or None
+        return rows
 
     #----- The queue
     def queue_rows(self):
@@ -375,26 +385,51 @@ class Store:
         placeholders = ",".join("?" for _ in excluded)
         with self._lock:
             cur = self._db.execute(
-                "SELECT * FROM titles WHERE stage NOT IN (%s)"
-                " ORDER BY queue_order IS NULL, queue_order, id" % placeholders,
+                "SELECT %s FROM titles WHERE stage NOT IN (%s)"
+                " ORDER BY queue_order IS NULL, queue_order, id" % (QUEUE_COLUMNS, placeholders),
                 excluded,
             )
-            return [self._row_to_dict(r) for r in cur.fetchall()]
+            rows = []
+            for r in cur.fetchall():
+                d = dict(r)
+                d["decision"] = _unjson(d.pop("decision_json", None))
+                rows.append(d)
+            return rows
 
     def place(self, title_id):
         #----- the back of the queue, or the end of the show's block so a show stays contiguous.
-        row = self.get(title_id)
-        if row is None:
-            return
-        others = [r for r in self.queue_rows() if r["id"] != title_id]
-        ordered = [r["id"] for r in others]
-        index = len(ordered)
-        if row.get("kind") == "tv" and row.get("show"):
-            for i, r in enumerate(others):
-                if r.get("kind") == "tv" and r.get("show") == row["show"]:
-                    index = i + 1
-        ordered.insert(index, title_id)
-        self.renumber(ordered)
+        with self._lock:
+            row = self._db.execute(
+                "SELECT kind, show FROM titles WHERE id = ?", (title_id,)
+            ).fetchone()
+            if row is None:
+                return
+            others = [r for r in self.queue_rows() if r["id"] != title_id]
+            index = len(others)
+            if row["kind"] == "tv" and row["show"]:
+                for i, r in enumerate(others):
+                    if r.get("kind") == "tv" and r.get("show") == row["show"]:
+                        index = i + 1
+            #----- a row with no order yet forces a full renumber;  otherwise only the rows behind the slot move.
+            if any(r["queue_order"] is None for r in others):
+                ordered = [r["id"] for r in others]
+                ordered.insert(index, title_id)
+                self._db.executemany(
+                    "UPDATE titles SET queue_order = ? WHERE id = ?",
+                    [(n, i) for n, i in enumerate(ordered, 1)],
+                )
+            elif index == len(others):
+                last = others[-1]["queue_order"] if others else 0
+                self._db.execute("UPDATE titles SET queue_order = ? WHERE id = ?", (last + 1, title_id))
+            else:
+                slot = others[index]["queue_order"]
+                self._db.executemany(
+                    "UPDATE titles SET queue_order = queue_order + 1 WHERE id = ?",
+                    [(r["id"],) for r in others[index:]],
+                )
+                self._db.execute("UPDATE titles SET queue_order = ? WHERE id = ?", (slot, title_id))
+            self._db.commit()
+        self._changed()
 
     def renumber(self, ordered_ids):
         with self._lock:
@@ -403,6 +438,7 @@ class Store:
                 [(n, i) for n, i in enumerate(ordered_ids, 1)],
             )
             self._db.commit()
+        self._changed()
 
     def needs_decision(self):
         rows = self.all(stage=HELD) + self.all(stage=FAILED)
@@ -421,33 +457,51 @@ class Store:
             return {r["stage"]: r["n"] for r in cur.fetchall()}
 
     #----- Mutation and stage transitions
-    def update(self, title_id, **fields):
-        log.debug("title %s fields updated: %s", title_id, ", ".join(sorted(fields)))
-        if not fields:
-            return
+    def _write(self, title_id, fields):
+        fields = dict(fields)
         for key, column in JSON_COLUMNS.items():
             if key in fields:
                 fields[column] = _json(fields.pop(key))
         fields["updated_at"] = time.time()
         assignments = ", ".join("%s = ?" % k for k in fields)
         params = list(fields.values()) + [title_id]
+        self._db.execute("UPDATE titles SET %s WHERE id = ?" % assignments, params)
+
+    def _history(self, title_id, stage, detail):
+        self._db.execute(
+            "INSERT INTO history (title_id, stage, detail, at) VALUES (?, ?, ?, ?)",
+            (title_id, stage, detail, time.time()),
+        )
+
+    def update(self, title_id, **fields):
+        log.debug("title %s fields updated: %s", title_id, ", ".join(sorted(fields)))
+        if not fields:
+            return
         with self._lock:
-            self._db.execute("UPDATE titles SET %s WHERE id = ?" % assignments, params)
+            self._write(title_id, fields)
             self._db.commit()
 
-    def advance(self, title_id, stage, detail=None, **fields):
+    #----- the row and its history lines land in one transaction;  'notes' are history lines ahead of 'detail'.
+    def advance(self, title_id, stage, detail=None, notes=(), **fields):
         log.debug("title %s -> %s%s", title_id, stage, ": " + detail if detail else "")
         fields["stage"] = stage
-        self.update(title_id, **fields)
-        self.record(title_id, stage, detail)
+        with self._lock:
+            self._write(title_id, fields)
+            for note in notes:
+                self._history(title_id, stage, note)
+            self._history(title_id, stage, detail)
+            self._db.commit()
+        self._changed()
 
-    def hold(self, title_id, reasons):
+    def hold(self, title_id, reasons, notes=(), **fields):
         entries = normalise_reasons(reasons)
         summary = "; ".join(e["text"] for e in entries)
         #----- a past 'retry_after' left in place would have 'due_for_retry' release this hold.
-        self.advance(title_id, HELD, summary, reason=summary, reasons=entries, retry_after=None)
+        self.advance(
+            title_id, HELD, summary, notes=notes, reason=summary, reasons=entries, retry_after=None, **fields
+        )
 
-    def hold_for_retry(self, title_id, reasons, delay):
+    def hold_for_retry(self, title_id, reasons, delay, notes=(), **fields):
         row = self.get(title_id) or {}
         attempts = (row.get("attempts") or 0) + 1
         entries = normalise_reasons(reasons)
@@ -456,10 +510,12 @@ class Store:
             title_id,
             HELD,
             "%s (attempt %d, retrying in %ds)" % (summary, attempts, int(delay)),
+            notes=notes,
             reason=summary,
             reasons=entries,
             attempts=attempts,
             retry_after=time.time() + delay,
+            **fields
         )
         return attempts
 
@@ -476,50 +532,14 @@ class Store:
     #----- History
     def record(self, title_id, stage, detail=None):
         with self._lock:
-            self._db.execute(
-                "INSERT INTO history (title_id, stage, detail, at) VALUES (?, ?, ?, ?)",
-                (title_id, stage, detail, time.time()),
-            )
+            self._history(title_id, stage, detail)
             self._db.commit()
 
     def reset_for_reimport(self, title_id):
-        self.advance(
-            title_id,
-            DETECTED,
-            "source reappeared in import, reset for a fresh run",
-            kind=None,
-            title=None,
-            year=None,
-            show=None,
-            season=None,
-            episode=None,
-            episode_last=None,
-            tmdb=None,
-            imdb=None,
-            tvdb=None,
-            job_id=None,
-            work_path=None,
-            output_path=None,
-            encoder=None,
-            grain_ratio=None,
-            probe=None,
-            identity=None,
-            decision=None,
-            comparison=None,
-            output_probe=None,
-            reason=None,
-            reasons=None,
-            candidates=None,
-            pinned=None,
-            attempts=0,
-            retry_after=None,
-            overridden=0,
-            quarantine_path=None,
-            origin_path=None,
-            poster_url=None,
-            supersedes=None,
-            sibling_comparison=None,
-        )
+        #----- every column but the row's identity and place is cleared, so a column added to the schema is covered.
+        fields = {column: None for column in self._title_columns if column not in KEPT_ON_REIMPORT}
+        fields.update(attempts=0, overridden=0)
+        self.advance(title_id, DETECTED, "source reappeared in import, reset for a fresh run", **fields)
         self.place(title_id)
 
     def forget(self, title_id):
@@ -622,12 +642,9 @@ class Store:
 
     def audit_totals(self):
         with self._lock:
-            cur = self._db.execute(
-                "SELECT COUNT(*) n, SUM(CASE WHEN checks_json IS NOT NULL AND checks_json != '[]'"
-                " THEN 1 ELSE 0 END) f, MAX(audited_at) latest FROM findings"
-            )
+            cur = self._db.execute("SELECT COUNT(*) n, MAX(audited_at) latest FROM findings")
             row = cur.fetchone()
-            return {"audited": row["n"] or 0, "findings": row["f"] or 0, "latest": row["latest"]}
+            return {"audited": row["n"] or 0, "latest": row["latest"]}
 
     def finding_mark_import(self, finding_id, import_path):
         with self._lock:

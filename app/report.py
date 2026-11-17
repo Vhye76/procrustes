@@ -61,11 +61,11 @@ def import_state(finding, orchestrator, store, repairable):
     return {
         "repairable": repairable,
         "in_pipeline": in_pipeline,
-        "copy": orchestrator.import_progress(finding["id"]),
+        "copy": orchestrator.repairs.progress(finding["id"]),
     }
 
 
-def build_row(finding, profile, orchestrator, store):
+def judge(finding, profile):
     measured = finding.get("measured") or {}
     kind = finding.get("kind")
     checks = measured.get("rows") or []
@@ -81,7 +81,24 @@ def build_row(finding, profile, orchestrator, store):
     found["title"] = title_of(finding, measured)
     found["kind"] = kind
     found["path"] = finding["path"]
-    broken = rules.evaluate(found, kind, profile, checks=checks)
+    return found, rules.evaluate(found, kind, profile, checks=checks)
+
+
+def count_broken(store, settings, kinds):
+    count = 0
+    for kind in kinds:
+        profile = settings.profile(kind)
+        for finding in store.audit_rows(kind):
+            if judge(finding, profile)[1]:
+                count += 1
+    return count
+
+
+def build_row(finding, profile, orchestrator, store):
+    measured = finding.get("measured") or {}
+    kind = finding.get("kind")
+    checks = measured.get("rows") or []
+    found, broken = judge(finding, profile)
     found["broken"] = "; ".join(b["label"] for b in broken) or None
     unreadable = "unreadable" in (finding.get("checks") or [])
     return {

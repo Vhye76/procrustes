@@ -22,6 +22,7 @@ GROUPS = (
     ("access", "Access", "account"),
 )
 
+OUTPUT_CODECS = ("hevc", "av1")
 X265_PRESETS = (
     "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower",
     "veryslow", "placebo",
@@ -132,7 +133,7 @@ SETTINGS = (
 
     Setting("output_codec", "encoding", "Output codec",
             "Codec the encoder produces;  a source already in a passthrough codec is never re-encoded.",
-            "choice", _kinds("hevc"), per_kind=True, choices=configmod.VALID_CODECS),
+            "choice", _kinds("hevc"), per_kind=True, choices=OUTPUT_CODECS),
     Setting("encode_sd", "encoding", "Encode SD sources",
             "Off passes an SD source through untouched;  on sends it to the encoder.",
             "bool", _kinds(False), per_kind=True),
@@ -359,7 +360,6 @@ POOL_KEYS = ("max_jobs", "gpu_slots", "cpu_slots")
 #----- written only through the account endpoint, which checks a factor first;  the settings batch refuses them.
 SWITCH_KEYS = ("auth_enabled",)
 SWITCH_MESSAGE = "set from the User Settings page"
-MIGRATED_PAL = "pal_speedup_check"
 
 
 #----- Coercion and validation of one value, from JSON or from the form
@@ -488,7 +488,6 @@ class Settings:
         self._load()
 
     def _load(self):
-        self._migrate()
         loaded = {}
         for storage_key, text in self.store.settings_all():
             key, kind = _split(storage_key)
@@ -505,20 +504,6 @@ class Settings:
         with self._lock:
             self._values = loaded
         log.info("settings loaded, %d stored value(s)", len(loaded))
-
-    #----- a stored PAL check becomes the PAL rule's ignore flag, inverted, once.
-    def _migrate(self):
-        stored = dict(self.store.settings_all())
-        if MIGRATED_PAL in stored:
-            try:
-                checking = bool(json.loads(stored[MIGRATED_PAL]))
-            except ValueError:
-                checking = True
-            target = rules.RULE_BY_KEY["pal_speedup"].ignore_key
-            if target not in stored:
-                self.store.settings_put([(target, json.dumps(not checking), time.time())])
-            self.store.settings_delete([MIGRATED_PAL])
-            log.info("setting %s migrated to %s=%s", MIGRATED_PAL, target, not checking)
 
     def get(self, key, kind=None):
         setting = BY_KEY[key]
@@ -710,7 +695,7 @@ class Settings:
         return out
 
     def banner(self):
-        #----- one line per storage key, a '*' marking a stored value against a default.
+        #----- one (stored, line) pair per storage key, a '*' marking a stored value against a default.
         lines = []
         with self._lock:
             stored = set(self._values)
@@ -719,12 +704,15 @@ class Settings:
             if setting.per_kind:
                 for kind in KINDS:
                     storage_key = "%s.%s" % (setting.key, kind)
-                    mark = "*" if storage_key in stored else " "
-                    lines.append("%-*s %s %s" % (width, storage_key, mark, _fmt(self.get(setting.key, kind))))
+                    held = storage_key in stored
+                    lines.append((held, "%-*s %s %s" % (
+                        width, storage_key, "*" if held else " ", _fmt(self.get(setting.key, kind)))))
             else:
-                mark = "*" if setting.key in stored else " "
-                lines.append("%-*s %s %s" % (width, setting.key, mark, _fmt(self.display(setting.key, self.get(setting.key)))))
-        return "\n".join(lines)
+                held = setting.key in stored
+                lines.append((held, "%-*s %s %s" % (
+                    width, setting.key, "*" if held else " ",
+                    _fmt(self.display(setting.key, self.get(setting.key))))))
+        return lines
 
 
 def _fmt(value):

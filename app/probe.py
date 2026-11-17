@@ -2,7 +2,8 @@ import json
 import logging
 import os
 import re
-import subprocess
+
+from . import runner
 
 log = logging.getLogger("probe")
 
@@ -42,14 +43,12 @@ class ProbeError(RuntimeError):
 
 
 #----- Tool invocation
-def _run(cmd, timeout=600):
-    log.debug("running %s", " ".join(str(c) for c in cmd))
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    log.debug("exit %d from %s", proc.returncode, cmd[0])
+def _run(cmd, timeout=runner.PROBE_TIMEOUT):
+    proc = runner.run(cmd, timeout=timeout)
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def ffprobe_json(path, extra=None, timeout=600):
+def ffprobe_json(path, extra=None, timeout=runner.PROBE_TIMEOUT):
     cmd = [FFPROBE, "-v", "error", "-of", "json"]
     if extra:
         cmd += list(extra)
@@ -63,7 +62,7 @@ def ffprobe_json(path, extra=None, timeout=600):
         raise ProbeError("ffprobe returned unparseable JSON for %s: %s" % (path, exc))
 
 
-def mkvmerge_json(path, timeout=600):
+def mkvmerge_json(path, timeout=runner.PROBE_TIMEOUT):
     rc, out, err = _run([MKVMERGE, "-J", str(path)], timeout=timeout)
     if rc not in (0, 1):
         raise ProbeError("mkvmerge -J failed on %s: %s" % (path, (out or err or "").strip()[-400:]))
@@ -157,7 +156,7 @@ class Probe:
         return d
 
 
-def probe(path, keep_langs=None):
+def probe(path, keep_langs=None, oshash=False):
     keep_langs = tuple(keep_langs or KEEP_LANGS)
     log.debug("probing %s", path)
     data = ffprobe_json(
@@ -209,7 +208,7 @@ def probe(path, keep_langs=None):
         "format_name": fmt.get("format_name"),
         "segment_title": ((fmt.get("tags") or {}).get("title") or "").strip() or None,
         "size_bytes": int(fmt.get("size") or 0) or _size_on_disk(path),
-        "oshash": opensubtitles_hash(path),
+        "oshash": opensubtitles_hash(path) if oshash else None,
         "audio_channels_max": max([a["channels"] for a in audio], default=0),
         "audio_default_count": sum(1 for a in audio if a["default"]),
         "subtitle_default_count": sum(
@@ -308,6 +307,7 @@ def _video_summary(s):
     depth = bit_depth(pix_fmt)
     dv = _dolby_vision(s)
     return {
+        "index": s.get("index"),
         "codec": (s.get("codec_name") or "").lower(),
         "profile": s.get("profile"),
         "width": width,

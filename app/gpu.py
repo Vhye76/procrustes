@@ -4,7 +4,6 @@ import subprocess
 
 log = logging.getLogger("gpu")
 
-RENDER_NODE = os.environ.get("RENDER_NODE", "/dev/dri/renderD128")
 VAINFO = os.environ.get("VAINFO", "vainfo")
 
 REQUIRED_PROFILE = "VAProfileAV1Profile0"
@@ -63,8 +62,8 @@ def parse_vainfo(text):
 
 
 #----- The probe
-def probe(cfg=None, render_node=None):
-    status = _probe(cfg, render_node)
+def probe(cfg):
+    status = _probe(cfg)
     if status.available:
         log.info("gpu available on %s: %s", status.render_node, status.reason)
     else:
@@ -72,11 +71,11 @@ def probe(cfg=None, render_node=None):
     return status
 
 
-def _probe(cfg=None, render_node=None):
-    node = render_node or getattr(cfg, "render_node", None) or RENDER_NODE
+def _probe(cfg):
+    node = cfg.render_node
     log.debug("probing render node %s", node)
 
-    if cfg is not None and not cfg.gpu_enabled:
+    if not cfg.gpu_enabled:
         return GpuStatus(False, "RENDER_GID is unset, GPU support is not configured", node)
 
     if not os.path.exists(node):

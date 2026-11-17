@@ -2,7 +2,7 @@ import logging
 import os
 import re
 
-from . import probe
+from . import probe, tags
 
 log = logging.getLogger("compare")
 
@@ -14,7 +14,7 @@ AMBIGUOUS = "ambiguous"
 PIXEL_TOLERANCE = 0.05
 BITRATE_TOLERANCE = 0.25
 EDITION_RUNTIME_TOLERANCE_S = 30
-KEEP_LANGS = ("eng", "en", "und")
+KEEP_LANGS = probe.KEEP_LANGS
 
 CODEC_EFFICIENCY = {
     "h264": 1.0,
@@ -214,16 +214,18 @@ def _variable_aspect(secondary):
     return "%dx%d in %.0f%% of samples" % (secondary["width"], secondary["height"], secondary["share"] * 100)
 
 
-def measure(path, crop=None, keep_langs=None, efficiency=None):
-    from . import probe as probemod, tags as tagsmod
-
-    container = probemod.probe(path, keep_langs=keep_langs).container
-    video = container.get("video") or {}
+def measure(path, crop=None, keep_langs=None, efficiency=None, container=None):
+    if container is None:
+        container = probe.probe(path, keep_langs=keep_langs).container
+    #----- copied, so the figures filled in below never reach the caller's container.
+    container = dict(container)
+    video = dict(container.get("video") or {})
+    container["video"] = video
     if not video.get("frame_count") or not video.get("bitrate"):
         totals = None
         try:
-            totals = probemod.video_packet_totals(path)
-        except probemod.ProbeError as exc:
+            totals = probe.video_packet_totals(path)
+        except probe.ProbeError as exc:
             log.debug("video packets unreadable on %s: %s", path, exc)
         if totals:
             if not video.get("frame_count"):
@@ -239,11 +241,11 @@ def measure(path, crop=None, keep_langs=None, efficiency=None):
     structure = None
     ratio = None
     try:
-        structure = "flattened" if tagsmod.is_flattened(tagsmod.read_tags(path)) else "targeted"
+        structure = "flattened" if tags.is_flattened(tags.read_tags(path)) else "targeted"
     except Exception as exc:
         log.debug("tag structure unreadable on %s: %s", path, exc)
     try:
-        ratio = round(tagsmod.byte_sum_ratio(path), 4)
+        ratio = round(tags.byte_sum_ratio(path), 4)
     except Exception as exc:
         log.debug("byte-sum ratio unreadable on %s: %s", path, exc)
     return attributes(

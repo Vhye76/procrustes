@@ -1,12 +1,11 @@
 import logging
 import os
 import re
-import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
-from . import probe as probemod
+from . import probe as probemod, runner
 
 log = logging.getLogger("tags")
 
@@ -25,7 +24,7 @@ SEASON = "SEASON"
 EPISODE = "EPISODE"
 MOVIE = "MOVIE"
 
-KEEP_LANGS = ("eng", "en", "und")
+KEEP_LANGS = probemod.KEEP_LANGS
 STATS_RATIO_FLOOR = 0.5
 COLOUR_TAGS = ("color_primaries", "color_transfer", "color_space")
 
@@ -34,19 +33,15 @@ class TagError(RuntimeError):
     pass
 
 
-def _run(cmd, timeout=3600):
-    log.debug("running %s", " ".join(str(c) for c in cmd))
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def _run(cmd):
+    return runner.run(cmd, timeout=runner.EDIT_TIMEOUT)
 
 
 #----- Reading
 def read_tags(path):
     proc = _run([MKVEXTRACT, str(path), "tags", "-"])
     if proc.returncode != 0:
-        raise TagError(
-            "mkvextract failed rc=%d: %s"
-            % (proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:])
-        )
+        raise TagError("mkvextract failed %s" % runner.failure(proc))
     body = (proc.stdout or "").strip()
     if not body:
         return None
@@ -168,26 +163,26 @@ def build_tv_xml(show, tvdb, tmdb, season, episode_title, episode_number, carry=
 
 
 #----- Writing
-def write_tags(path, xml, segment_title=None, add_stats=True):
+def write_tags(path, xml, segment_title=None, track_edits=None):
     handle, xml_path = tempfile.mkstemp(suffix=".xml", prefix="procrustes-tags-")
     try:
         with os.fdopen(handle, "w") as fh:
             fh.write(xml)
+        args = [MKVPROPEDIT, str(path)] + list(track_edits or [])
         #----- global: replaces untargeted tags only;  all: would take per-track statistics with it.
-        args = [MKVPROPEDIT, str(path), "--tags", "global:%s" % xml_path]
+        args += ["--tags", "global:%s" % xml_path]
         if segment_title is not None:
             args += ["--edit", "info", "--set", "title=%s" % segment_title]
+        #----- trailing, so the statistics are computed after every edit in this run.
+        args += ["--add-track-statistics-tags"]
         proc = _run(args)
-        log.debug("mkvpropedit tag write exit %d", proc.returncode)
         if proc.returncode != 0:
-            raise TagError(
-                "mkvpropedit tag write failed rc=%d: %s"
-                % (proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:])
-            )
+            raise TagError("mkvpropedit tag write failed %s" % runner.failure(proc))
         log.info(
-            "tags written to %s%s",
+            "tags and statistics written to %s%s%s",
             os.path.basename(str(path)),
             ", segment title set" if segment_title is not None else "",
+            ", track flags repaired" if track_edits else "",
         )
     finally:
         try:
@@ -195,20 +190,20 @@ def write_tags(path, xml, segment_title=None, add_stats=True):
         except OSError:
             pass
 
-    if add_stats:
-        return refresh_statistics(path)
-    return None
+    #----- a file that kept its statistics as global tags loses them to the tag write.
+    ratio = byte_sum_ratio(path)
+    log.debug("byte-sum ratio after the tag write: %.4f", ratio)
+    if ratio <= 0.01:
+        log.info("statistics came back zero, re-running add-track-statistics-tags")
+        ratio = refresh_statistics(path)
+    return ratio
 
 
 #----- Track statistics
 def add_track_statistics(path):
     proc = _run([MKVPROPEDIT, str(path), "--add-track-statistics-tags"])
-    log.debug("add-track-statistics-tags exit %d", proc.returncode)
     if proc.returncode != 0:
-        raise TagError(
-            "adding track statistics failed rc=%d: %s"
-            % (proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:])
-        )
+        raise TagError("adding track statistics failed %s" % runner.failure(proc))
 
 
 def byte_sum_ratio(path):
@@ -293,9 +288,8 @@ def show_identity(path):
 
 
 #----- The readiness gate
-def check_movie(path, expected_title, required=CANONICAL_MOVIE):
+def check_movie(root, expected_title, required=CANONICAL_MOVIE):
     problems = []
-    root = read_tags(path)
     if root is None:
         return ["no tags at all"]
 
@@ -321,9 +315,8 @@ def check_movie(path, expected_title, required=CANONICAL_MOVIE):
     return problems
 
 
-def check_tv(path, expected_show, expected_episode_title, levels=(COLLECTION, SEASON, EPISODE)):
+def check_tv(root, expected_show, expected_episode_title, levels=(COLLECTION, SEASON, EPISODE)):
     problems = []
-    root = read_tags(path)
     if root is None:
         return ["no tags at all"]
 
@@ -356,10 +349,9 @@ def check_tv(path, expected_show, expected_episode_title, levels=(COLLECTION, SE
     return problems
 
 
-def check_tracks(path, keep_langs=None):
+def check_tracks(rows, keep_langs=None):
     keep_langs = tuple(keep_langs or KEEP_LANGS)
     problems = []
-    rows, data = probemod.track_selectors(path)
 
     audio_defaults = sum(1 for r in rows if r["type"] == "audio" and r["default"])
     if audio_defaults != 1:
@@ -411,9 +403,8 @@ def _carried(video, name):
     return video.get(name) is not None or in_bitstream is not None
 
 
-def check_hdr(path, baseline=None):
+def check_hdr(video, baseline=None):
     problems = []
-    video = probemod.probe(path).video
     if not video.get("hdr") and not (baseline or {}).get("hdr"):
         return problems
 
@@ -449,11 +440,10 @@ def _subtitle_pairs(rows, keep_langs, by_name=False):
     return pairs
 
 
-def check_subtitles(path, baseline=None, keep_langs=None):
+def check_subtitles(rows, baseline=None, keep_langs=None):
     if not baseline:
         return []
     keep_langs = tuple(keep_langs or KEEP_LANGS)
-    rows, _ = probemod.track_selectors(path)
     expected = _subtitle_pairs(baseline, keep_langs, by_name=True)
     actual = _subtitle_pairs([r for r in rows if r["type"] == "subtitles"], keep_langs)
     #----- loss against the baseline is a hold;  a track the output gained is not.
@@ -469,8 +459,7 @@ def check_subtitles(path, baseline=None, keep_langs=None):
     return problems
 
 
-def check_segment_title(path, expected):
-    _, data = probemod.track_selectors(path)
+def check_segment_title(data, expected):
     actual = ((data.get("container") or {}).get("properties") or {}).get("title")
     if actual != expected:
         return ["segment title is %r, expected %r" % (actual, expected)]
@@ -478,20 +467,24 @@ def check_segment_title(path, expected):
 
 
 def readiness(path, kind, expected_title, show=None, hdr_baseline=None, required=CANONICAL_MOVIE,
-              keep_langs=None, subtitle_baseline=None):
+              keep_langs=None, subtitle_baseline=None, video=None):
     problems = []
     if not os.path.isfile(path):
         return False, ["output file is missing"]
 
     try:
+        root = read_tags(path)
+        rows, data = probemod.track_selectors(path)
+        if video is None:
+            video = probemod.probe(path, keep_langs=keep_langs).video
         if kind == "movie":
-            problems += check_movie(path, expected_title, required=required)
+            problems += check_movie(root, expected_title, required=required)
         else:
-            problems += check_tv(path, show, expected_title)
-        problems += check_segment_title(path, expected_title)
-        problems += check_tracks(path, keep_langs=keep_langs)
-        problems += check_subtitles(path, baseline=subtitle_baseline, keep_langs=keep_langs)
-        problems += check_hdr(path, baseline=hdr_baseline)
+            problems += check_tv(root, show, expected_title)
+        problems += check_segment_title(data, expected_title)
+        problems += check_tracks(rows, keep_langs=keep_langs)
+        problems += check_subtitles(rows, baseline=subtitle_baseline, keep_langs=keep_langs)
+        problems += check_hdr(video, baseline=hdr_baseline)
     except (TagError, probemod.ProbeError) as exc:
         return False, problems + [str(exc)]
 

@@ -3,7 +3,6 @@ import json
 import logging
 import os
 import re
-import ssl
 import sys
 import threading
 import time
@@ -15,6 +14,7 @@ from urllib.parse import urlparse
 
 from . import VERSION
 from . import auth as authmod, provider as providermod, report as reportmod, rules, state
+from . import tls as tlsmod
 from .settings import SettingsError
 
 log = logging.getLogger("webui")
@@ -53,20 +53,6 @@ def fetch_poster_bytes(url):
         return None
 
 
-class TLSError(RuntimeError):
-    pass
-
-
-#----- TLS
-def build_ssl_context(cfg):
-    try:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cfg.tls_cert, cfg.tls_key)
-    except (OSError, ssl.SSLError) as exc:
-        raise TLSError("cannot load %s and %s: %s" % (cfg.tls_cert, cfg.tls_key, exc))
-    return context
-
-
 #----- Request handling
 #----- each page serves the login form in its place without a session.
 PUBLIC_PAGES = {
@@ -77,6 +63,11 @@ PUBLIC_PAGES = {
     "/account": "account.html",
 }
 HTML = "text/html; charset=utf-8"
+#----- the script and stylesheet the signed-in pages share, served to anyone as the login form is.
+SHARED_ASSETS = {
+    "/static/common.js": ("common.js", "text/javascript; charset=utf-8"),
+    "/static/common.css": ("common.css", "text/css; charset=utf-8"),
+}
 #----- the caller while authentication is off:  every gate passes, no account endpoint applies.
 OPERATOR = {"id": None, "username": None}
 
@@ -135,7 +126,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def _json(self, status, data, headers=None):
-        self._send(status, json.dumps(data, default=str, indent=2), headers=headers)
+        self._send(status, json.dumps(data, default=str, separators=(",", ":")), headers=headers)
 
     #----- The session gate
     def _cookie_token(self):
@@ -178,6 +169,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "version": VERSION})
             if path == "/favicon.ico":
                 return self._static("procrustes.png", "image/png", cache="max-age=86400")
+            if path in SHARED_ASSETS:
+                return self._static(*SHARED_ASSETS[path])
             if path == "/api/login":
                 return self._json(200, self.app.login_state())
             user = self._user()
@@ -197,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
                 queue = self.app.orchestrator.queue_view()
                 progress = self.app.orchestrator.progress()
                 return self._json(
-                    200, [self.app.annotate(r, queue, progress) for r in self.app.store.all()]
+                    200, [self.app.annotate(r, queue, progress) for r in self.app.store.all(light=True)]
                 )
             if path == "/api/held":
                 return self._json(200, self.app.store.needs_decision())
@@ -286,7 +279,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.app.settings.tmdb_key_set():
                 return self._json(409, {"error": KEY_WAIT})
             try:
-                result = self.app.orchestrator.import_finding(finding_id)
+                result = self.app.orchestrator.repairs.start(finding_id)
             except ValueError as exc:
                 return self._json(400, {"error": str(exc)})
             return self._json(200, result)
@@ -427,12 +420,13 @@ def _chosen_identity(kind, body):
 #----- The server
 
 class WebUI:
-    def __init__(self, cfg, orchestrator, store, settings, auth, log_path=None):
+    def __init__(self, cfg, orchestrator, store, settings, auth, tls_pair, log_path=None):
         self.cfg = cfg
         self.orchestrator = orchestrator
         self.store = store
         self.settings = settings
         self.auth = auth
+        self.tls_pair = tls_pair
         self.log_path = log_path
         self.httpd = None
         self.thread = None
@@ -630,9 +624,7 @@ class WebUI:
             self.store.place(title_id)
             return {"ok": True, "action": "overridden and requeued"}
         if action == "discard":
-            outcome = self.orchestrator._quarantine(
-                title_id, row["source_path"], "discarded by operator"
-            )
+            outcome = self.orchestrator.discard(title_id, row["source_path"])
             log.info("operator discarded title %s: %s", title_id, outcome)
             return {"ok": True, "action": outcome}
         if action == "identify":
@@ -653,7 +645,7 @@ class WebUI:
         raise ValueError("action must be one of keep, retry, override, discard, forget, identify")
 
     def start(self):
-        context = build_ssl_context(self.cfg)
+        context = tlsmod.load(*self.tls_pair)
         self.httpd = Server(("0.0.0.0", self.cfg.web_port), Handler, context)
         self.httpd.app = self
         self.thread = threading.Thread(

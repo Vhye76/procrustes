@@ -6,7 +6,7 @@ import time
 
 import re
 
-from . import compare, episodes, media, probe as probemod, standards, tags, titles
+from . import compare, episodes, media, probe as probemod, report, standards, tags, titles
 
 log = logging.getLogger("audit")
 
@@ -24,6 +24,7 @@ TAG_INCOMPLETE = "tag incomplete"
 EPISODES_IN_FILE = "episodes in file"
 RANGE_DURATION_RATIO = 1.8
 RANGE_MEDIAN_FLOOR = 3
+BROKEN_COUNT_INTERVAL = 30
 
 HDR_ROWS = (
     ("mastering_display", "mastering display"),
@@ -392,6 +393,9 @@ class Auditor:
             "next_at": None,
             "current": None,
         }
+        self._broken = None
+        self._broken_at = 0.0
+        self._broken_stale = True
 
     def start(self):
         if not self.cfg.audit_enabled:
@@ -410,13 +414,42 @@ class Auditor:
     def rescan(self):
         removed = self.store.audit_forget_all()
         log.info("library audit findings wiped, %d row(s), full rescan requested", removed)
+        self.settings_changed()
         self._restart.set()
         self._wake.set()
+
+    def settings_changed(self):
+        with self._lock:
+            self._broken = None
+            self._broken_stale = True
+
+    def _measured(self):
+        with self._lock:
+            self._broken_stale = True
+
+    #----- recounted at once after a settings change, and at most once per interval while a pass is measuring.
+    def broken_count(self):
+        with self._lock:
+            held = self._broken
+            fresh = held is not None and (
+                not self._broken_stale or time.time() - self._broken_at < BROKEN_COUNT_INTERVAL
+            )
+        if fresh:
+            return held
+        if self.settings is None:
+            return 0
+        count = report.count_broken(self.store, self.settings, sorted(self.layout.libraries))
+        with self._lock:
+            self._broken = count
+            self._broken_at = time.time()
+            self._broken_stale = False
+        return count
 
     def status(self):
         with self._lock:
             snapshot = dict(self._status)
         snapshot.update(self.store.audit_totals())
+        snapshot["findings"] = self.broken_count()
         snapshot["enabled"] = bool(self.cfg.audit_enabled)
         return snapshot
 
@@ -491,7 +524,8 @@ class Auditor:
             )
             assessed += 1
             if failed:
-                log.info("audit finding on %s: %s", os.path.basename(path), summary)
+                log.info("audit measured %s: %s", os.path.basename(path), summary)
+            self._measured()
             self._set(done=len(seen), current=None)
             if self.stop_event.wait(self.cfg.audit_interval):
                 break
@@ -500,11 +534,11 @@ class Auditor:
         removed = self.store.audit_forget_missing(seen) if not interrupted else 0
         listed = self._folder_phase() if not interrupted else 0
         self._set(running=False, finished_at=time.time(), current=None)
-        totals = self.store.audit_totals()
+        self.settings_changed()
         log.info(
-            "library audit pass finished: %d assessed, %d unchanged, %d forgotten, %d finding(s),"
+            "library audit pass finished: %d assessed, %d unchanged, %d forgotten, %d file(s) break a rule,"
             " %d file(s) listed as two episodes",
-            assessed, len(seen) - assessed, removed, totals["findings"], listed,
+            assessed, len(seen) - assessed, removed, self.broken_count(), listed,
         )
 
     def _folder_phase(self):
