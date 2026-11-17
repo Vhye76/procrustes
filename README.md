@@ -23,7 +23,7 @@ Every title carries a stage, shown in the Stage column of the dashboard.  These 
 | COMPARED | compared | Checked against whatever 'complete/' and the library already hold, in that order.  Also the value recorded when there is no incumbent in either, and when the incumbent could not be read.  A second arrival of a title still in the pipeline holds here naming the first, with its own table against the incumbent and a second against the first arrival. |
 | ROUTED | waiting for encoder | The encoder is chosen and the title waits for its pool, CPU, GPU or passthrough, which takes titles in queue order.  Assessment is done;  everything from here runs on the pool's thread when one is free. |
 | STAGED | staged | The source is copied into the encode work area. |
-| REMUXED | remuxed | Converted to Matroska if needed, non-English tracks dropped, track flags corrected:  one default audio track, no default on a non-forced subtitle, and exactly one default among forced subtitle tracks when any exists.  A kept-language subtitle named forced without the flag, such as 'English-FORCED-PGS', is flagged forced;  a forced flag is never cleared. |
+| REMUXED | remuxed | Converted to Matroska if needed, a text subtitle becoming SRT and a bitmap one copied as it is, non-English tracks dropped, track flags corrected:  one default audio track, no default on a non-forced subtitle, and exactly one default among forced subtitle tracks when any exists.  A kept-language subtitle named forced without the flag, such as 'English-FORCED-PGS', is flagged forced;  a forced flag is never cleared. |
 | TAGGED | tagged | Matroska tag block and segment title written. |
 | READY | ready | Passed the readiness gate, or was forced past it, and is queued for an encoder slot. |
 | ENCODING | encoding | An encoder is running.  Frames done of the total and the estimated time remaining appear beside it;  the count comes from the encoder itself, so a sparse subtitle track cannot make a running encode look stuck. |
@@ -151,7 +151,7 @@ Every one of these is echoed into the log and onto /api/status at startup, so wh
 
 The environment is the deployment surface only.  OUTPUT_CODEC, CRF, TV_ENCODE_SD, MAX_JOBS, GPU_SLOTS, CPU_SLOTS, ENCODE_HEADROOM, ENCODE_THREADS, POLL_INTERVAL, MTIME_QUIET and GRAIN_THRESHOLD are not read from the environment;  each is a setting in the section below, and one left in the environment is logged as ignored at startup.
 
-Every module logs what it does.  At the default 'info' the log records one line per meaningful action, naming the title, the stage and the outcome, and says why when something fails or degrades.  Set 'LOG_LEVEL=debug' to add the detail behind each of those lines:  command lines, per-gate comparisons, measured figures against their thresholds.  Logs go to stdout and to 'config/logs/procrustes.log', and the tail is served at /api/logs.
+Every module logs what it does.  At the default 'info' the log records one line per meaningful action, naming the title, the stage and the outcome, and says why when something fails or degrades.  Set 'LOG_LEVEL=debug' to add the detail behind each of those lines:  command lines, per-gate comparisons, measured figures against their thresholds.  Logs go to stdout and to 'config/logs/procrustes.log', which rotates at 10 MiB with five older files kept, and the tail is served at /api/logs.
 
 Six more are read directly by the modules that use them and are neither validated nor reported.  They exist to substitute a binary, not to configure the service:  FFPROBE, FFMPEG, MKVMERGE, MKVPROPEDIT, MKVEXTRACT and VAINFO.
 
@@ -180,7 +180,7 @@ Every setting under Encoding except the passthrough codec list and the Dolby Vis
 | Pipeline | max_jobs | 5 | assessment workers:  probe, screen, identify, compare and route, ahead of any encode |
 | Pipeline | gpu_slots | 2 | GPU encode threads, av1_qsv and hevc_qsv |
 | Pipeline | cpu_slots | 2 | CPU encode threads, each at the encoder thread count divided by this;  two gain little except on SD |
-| Pipeline | encode_headroom | 3.0 | multiple of source size required to admit a job |
+| Pipeline | encode_headroom | 3.0 | multiple of source size that must be free in the encode area, beyond what running jobs are still owed, to admit a job |
 | Pipeline | encode_threads | 0 | 0 autodetects from the cgroup CPU quota |
 | Pipeline | poll_interval | 15 | import watch interval in seconds;  the page refuses a value at or above mtime_quiet |
 | Pipeline | mtime_quiet | 30 | seconds a file must be untouched before it counts as stable |
@@ -191,7 +191,7 @@ Every setting under Encoding except the passthrough codec list and the Dolby Vis
 | Encoding | encode_sd | off / off | on sends an SD source to the encoder instead of passing it through |
 | Encoding | passthrough_codecs | hevc, av1 | source codecs never re-encoded |
 | Encoding | x265_preset, x265_crf | slow, 18 | libx265 speed and quality |
-| Encoding | x265_aq_mode, x265_aq_mode_film, x265_tune_film | 3, 4, grain | adaptive quantisation on a clean and on a grainy source, and the tune on a grainy one |
+| Encoding | x265_aq_mode, x265_aq_mode_film, x265_tune_film | 3, 4, grain | adaptive quantisation on a clean and on a grainy source, and the tune on a grainy one, passed to ffmpeg as '-tune' |
 | Encoding | x265_psy_rd, x265_psy_rdoq, x265_deblock | 2.0, 1.0, -1,-1 | the rest of the x265 params string |
 | Encoding | x265_pix_fmt | yuv420p10le | 10-bit output |
 | Encoding | x265_extra_params | empty | appended verbatim to the params string |
@@ -261,7 +261,7 @@ Evaluated in order, first match wins.
 3  Dolby Vision RPU present                libx265    on any setting
 4  output_codec av1 and grainy             libsvtav1  CPU
 5  output_codec av1                        av1_qsv    GPU
-6  grainy                                  libx265 aq-mode=4:tune=grain, or hevc_qsv per hevc_devices
+6  grainy                                  libx265 aq-mode=4 -tune grain, or hevc_qsv per hevc_devices
 7  otherwise                               libx265 aq-mode=3, or hevc_qsv per hevc_devices
 ```
 
@@ -293,7 +293,7 @@ Every encoder-bound title is also classified as progressive, interlaced or telec
 
 ## Comparison gates
 
-Before any encode, an arrival is compared against whatever 'complete/' and the library already hold, 'complete/' first because what is waiting to be promoted is the best copy known.  Every incumbent found is compared, and the arrival must win against each.  An incumbent is found by the provider ids in its folder name, or failing that by 'Title (Year)' or 'Show (Year)';  a folder whose ids name a different record is never one, so two shows that share a name are not compared.  Eight gates, in order:
+Before any encode, an arrival is compared against whatever 'complete/' and the library already hold, 'complete/' first because what is waiting to be promoted is the best copy known.  Every incumbent found is compared, and the arrival must win against each.  An incumbent is found by the provider ids in its folder name, or failing that by 'Title (Year)' or 'Show (Year)';  a folder whose ids name a different record is never one, so two shows that share a name are not compared.  Within a show the episode is found by the code parsed from each file name, never by a substring, so 'S01E10' does not match 'S01E100', and a two-episode file is the incumbent of either of its episodes.  Eight gates, in order:
 
 ```
 1  HDR or Dolby Vision present    losing it is never an upgrade
@@ -346,9 +346,9 @@ Episodes are matched by title against the provider's list and the SNNENN is deri
 
 A file with no SxxEyy can carry its season and episode as one bare number:  'Family Guy - 319 - Title.avi' or 'Family.Guy.319.Title.avi' is S03E19, and 'Season 10/1003 - Title.mkv' is S10E03 when the number's leading digits match the season folder.  Such a number is only a fallback like any other, and a guarded one:  a number that starts the name, follows a resolution or codec, reads as a year, or is followed by a year is not taken, so 'Fahrenheit 451 (2018)' stays a movie.  When no title matches and the provider does not list the bare number, the title holds at identification naming the show and the number, and Enter manually is the way on.  A file named only by number with no show name anywhere needs its show folder named with its ids, 'King of the Hill [tmdbid-2122]/Season 05/504 - Title.mkv';  without it the title holds, since a 'Season NN' folder is never read as a show name.
 
-Every answer is cached without expiry, an empty search result included, so a title held for an unresolvable name would hold again identically on any requeue.  A title that does not resolve is therefore looked up once more past the cache before it holds, and Retry on any other hold asks the providers again the same way.
+Every answer is cached without expiry, an empty search result included, so a title held for an unresolvable name would hold again identically on any requeue.  A title that does not resolve is therefore looked up once more past the cache before it holds, and Retry on any other hold asks the providers again the same way.  An episode list is read again past the cache as well, before an episode whose title matched nothing is numbered from its file name:  the series record, then every season whose episode count has changed and the season the file names, so an episode TMDb added or retitled after the first lookup is found.
 
-There is no offline mode, and this is the one that reads as a hang.  A container with no outbound access cannot identify anything, so every title holds with an exponential backoff, 'retry_base_delay' seconds doubling on each of 'retry_max_attempts' tries, and then waits for a person.  That is the intended behaviour rather than a fault, but it is worth knowing before pointing this at an isolated network.
+There is no offline mode, and this is the one that reads as a hang.  A container with no outbound access cannot identify anything, so every title holds with an exponential backoff, 'retry_base_delay' seconds doubling on each of 'retry_max_attempts' tries, and then waits for a person:  only a hold still inside its backoff releases itself, and Retry, Force through or Identify and Retry start the count again.  That is the intended behaviour rather than a fault, but it is worth knowing before pointing this at an isolated network.
 
 A title that cannot be identified holds, and nothing carries it past identification without an identity:  Retry and Force through are not offered.  Its detail shows the best match, the complete identity the pipeline thinks it is, or every one when several tie, which can be none at all, and a form to enter the identity by hand, with one button, Identify and Retry, which pins the identity and requeues the title with every later gate still in force, so a title already in 'complete/' or the library is compared against it.  A movie entered by hand needs a title and a year, a show its name, year, season, episode and episode title;  the ids are optional, nothing is read from the file name, and the names drop what was not entered:  'Title (2006)/Title (2006).mkv', or 'Title (2006) [tmdbid-123]/Title (2006).mkv' with a TMDB id.
 
@@ -370,9 +370,11 @@ The container takes an exclusive 'flock' on MEDIA_CONFIG/procrustes.lock at star
 
 An encode job directory lives only while a running title holds it.  Anything else in the encode area, a failed or held title's directory or one whose title was forgotten, is removed at startup and every 'job_reclaim_interval' seconds, and each removal is logged with its size.  The owner is tracked inside the process rather than by PID, because the supervisor has the same PID on every container start.
 
+Stopping the container terminates a running encode and leaves its title where it was:  nothing moves to 'hold/', no retry is counted, and the title resumes at its stored stage on the next start, re-staging from the source.
+
 ## Web UI
 
-HTTPS only, on WEB_PORT, which defaults to 443.  There is no HTTP listener and no redirect.  The certificate and key come from the '/certs' mount and are never generated:  if they are missing or unreadable the container logs the reason and exits rather than starting without TLS.
+HTTPS only, on WEB_PORT, which defaults to 443.  There is no HTTP listener and no redirect.  The certificate and key come from the '/certs' mount and are never generated:  if they are missing or unreadable the container logs the reason and exits rather than starting without TLS.  A connection that does not complete its TLS handshake within 10 seconds is dropped, and an idle one after 60.  A request that fails inside the server answers 500 with a JSON error and the traceback in the log, and a POST body over 1 MiB answers 413.
 
 A login in front of everything.  The first visit to a fresh store asks 'Require Authentication?'.  No opens the dashboard and the API to anyone who can reach the port, marked by an 'AUTH OFF' pill in the header and a warning at startup;  Yes takes a username and an authentication method and creates the first account.  Three methods per user:  password only, OTP only (a Google Authenticator or any RFC 6238 app, enrolled from a QR code or the secret typed by hand), or MFA with both.  Passwords are argon2id;  a code is accepted once;  five failures in fifteen minutes lock the username and the address for the rest of the window.  The switch, the session lifetime, the login mode, the password, the authenticator and the user list are all on the User Settings page under the menu.  Without a session every '/api/' route but the four below answers 401 and every page shows the login form;  the session cookie is Secure, HttpOnly and SameSite=Strict.
 

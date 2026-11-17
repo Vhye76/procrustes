@@ -1,7 +1,7 @@
 import logging
 import os
 
-from . import rules
+from . import media, rules
 
 log = logging.getLogger("encode")
 
@@ -43,7 +43,6 @@ DEVICE_BY_ENCODER = {LIBX265: CPU, LIBSVTAV1: CPU, AV1_QSV: GPU, HEVC_QSV: GPU}
 QSV_ENCODERS = (AV1_QSV, HEVC_QSV)
 
 
-#----- The routing decision
 #----- Field chains;  telecine removes one frame in five, interlaced keeps the count.
 FIELD_FILTERS = {
     "telecine": "fieldmatch,yadif=deint=interlaced,decimate",
@@ -53,6 +52,7 @@ FIELD_FILTERS = {
 TELECINE_FRAME_RATIO = 4.0 / 5.0
 
 
+#----- The routing decision
 class Decision:
     def __init__(self, action, gate, reason, encoder=None, grain=None, notes=None, fields=None,
                  params=None, devices=None, encoder_by_device=None, device=None):
@@ -358,13 +358,18 @@ def x265_hdr_params(video, dv_vbv_kbps=X265_DV_VBV_KBPS):
     return ":".join(parts)
 
 
+#----- passed as ffmpeg's '-tune';  libx265 rejects 'tune=' inside the params string and encodes without it.
+def x265_tune(params, grain):
+    if not grain:
+        return None
+    tune = str(params.get("x265_tune_film") or "grain").lower()
+    return None if tune == "none" else tune
+
+
 #----- The head of the x265 params string, before colour, extra params and pools
 def x265_tuning(params, grain):
     if grain:
         parts = ["aq-mode=%d" % int(params.get("x265_aq_mode_film", 4))]
-        tune = str(params.get("x265_tune_film") or "grain").lower()
-        if tune != "none":
-            parts.append("tune=%s" % tune)
     else:
         parts = ["aq-mode=%d" % int(params.get("x265_aq_mode", 3))]
     parts.append("psy-rd=%s" % params.get("x265_psy_rd", 2.0))
@@ -386,7 +391,7 @@ def build_command(decision, src, dst, video, params, crop=None, crf=None):
         )
     params = params or {}
 
-    args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1"]
+    args = [media.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1"]
 
     if decision.encoder in QSV_ENCODERS:
         node = params.get("render_node") or RENDER_NODE
@@ -425,6 +430,11 @@ def build_command(decision, src, dst, video, params, crop=None, crf=None):
         args += [
             "-c:v", "libx265",
             "-preset", str(params.get("x265_preset") or X265_PRESET),
+        ]
+        tune = x265_tune(params, decision.grain)
+        if tune:
+            args += ["-tune", tune]
+        args += [
             "-crf", str(crf if crf is not None else params.get("x265_crf", 18)),
             "-pix_fmt", str(params.get("x265_pix_fmt") or "yuv420p10le"),
         ]

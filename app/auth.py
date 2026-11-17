@@ -31,7 +31,7 @@ PASSWORD_MIN = 8
 USERNAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
 CODE = re.compile(r"^\d{6}$")
 
-#----- The library defaults are the parameters, recorded in CLAUDE.md section 30 and not retuned here.
+#----- argon2id at the library's default parameters.
 HASHER = argon2.PasswordHasher()
 #----- Verified against on an unknown username, so that path costs the same as a real one.
 DUMMY_HASH = HASHER.hash(secrets.token_urlsafe(16))
@@ -303,7 +303,11 @@ class Auth:
             reason = "unknown user"
         else:
             needs_password, needs_totp = mode_needs(row["mode"])
-            if needs_password and not verify_password(row["password_hash"], password or ""):
+            #----- a row that needs no password still costs one verification, so its mode cannot be timed.
+            password_ok = verify_password(
+                row["password_hash"] if needs_password else DUMMY_HASH, password or "",
+            )
+            if needs_password and not password_ok:
                 reason = "wrong password"
             elif needs_totp:
                 step = verify_code(row["totp_secret"], code, row.get("last_totp_step"))

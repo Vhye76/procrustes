@@ -14,6 +14,8 @@ MKVPROPEDIT = os.environ.get("MKVPROPEDIT", "mkvpropedit")
 
 KEEP_LANGS = ("eng", "en", "und")
 
+TEXT_SUBTITLE_CODECS = ("mov_text", "subrip", "srt", "ass", "ssa", "webvtt", "text")
+
 AVI_DURATION_TOLERANCE_S = 2.0
 REMUX_DURATION_TOLERANCE_S = 2.0
 
@@ -138,22 +140,38 @@ def packet_count(path, stream="v:0"):
 
 
 #----- Container conversion
-def to_matroska(src, dst, source_format=None):
+def to_matroska(src, dst):
     src = str(src)
-    fmt = (source_format or os.path.splitext(src)[1].lstrip(".")).lower()
-    log.debug("container conversion of %s, detected format %r", os.path.basename(src), fmt)
-    if fmt in ("avi", "divx", "xvid"):
+    data = probemod.ffprobe_json(src, ["-show_streams", "-show_format"])
+    names = ((data.get("format") or {}).get("format_name") or "").lower().split(",")
+    log.debug("container conversion of %s, format %s", os.path.basename(src), ",".join(names))
+    if "avi" in names:
         return _avi_to_mkv(src, dst)
-    return _mp4_to_mkv(src, dst)
+    subtitles = [
+        (s.get("codec_name") or "").lower()
+        for s in data.get("streams") or [] if s.get("codec_type") == "subtitle"
+    ]
+    return _mp4_to_mkv(src, dst, subtitles)
 
 
-def _mp4_to_mkv(src, dst):
+#----- ffmpeg encodes a subtitle text to text and never bitmap to text, so a bitmap stream is copied.
+def _subtitle_codec_args(subtitles):
+    args = []
+    for index, codec in enumerate(subtitles):
+        args += ["-c:s:%d" % index, "srt" if codec in TEXT_SUBTITLE_CODECS else "copy"]
+    return args
+
+
+def _mp4_to_mkv(src, dst, subtitles=()):
     chapters_in = chapter_count(src)
     tmp = str(dst) + ".part"
     cmd = [
         FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", src,
         "-map", "0:v", "-map", "0:a", "-map", "0:s?", "-map_chapters", "0",
-        "-c:v", "copy", "-c:a", "copy", "-c:s", "srt",
+        "-c:v", "copy", "-c:a", "copy",
+    ]
+    cmd += _subtitle_codec_args(subtitles)
+    cmd += [
     #----- a .part temp name gives ffmpeg no muxer to infer, so it is named explicitly.
         "-f", "matroska", tmp,
     ]

@@ -444,7 +444,8 @@ class Store:
     def hold(self, title_id, reasons):
         entries = normalise_reasons(reasons)
         summary = "; ".join(e["text"] for e in entries)
-        self.advance(title_id, HELD, summary, reason=summary, reasons=entries)
+        #----- a past 'retry_after' left in place would have 'due_for_retry' release this hold.
+        self.advance(title_id, HELD, summary, reason=summary, reasons=entries, retry_after=None)
 
     def hold_for_retry(self, title_id, reasons, delay):
         row = self.get(title_id) or {}

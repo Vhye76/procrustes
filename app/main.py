@@ -1,4 +1,5 @@
 import logging
+import logging.handlers
 import os
 import signal
 import sys
@@ -23,6 +24,8 @@ LEVELS = {
     "warning": logging.WARNING,
     "error": logging.ERROR,
 }
+LOG_MAX_BYTES = 10 * 1024 * 1024
+LOG_BACKUPS = 5
 
 
 #----- Logging
@@ -31,7 +34,9 @@ def setup_logging(level, log_path=None):
     if log_path:
         try:
             os.makedirs(os.path.dirname(log_path), exist_ok=True)
-            handlers.append(logging.FileHandler(log_path))
+            handlers.append(logging.handlers.RotatingFileHandler(
+                log_path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS,
+            ))
         except OSError:
             pass
     logging.basicConfig(
@@ -127,10 +132,6 @@ def main():
         log.warning("no library mounted, the incumbent comparison is disabled")
 
     gpu_status = gpumod.probe(cfg)
-    if gpu_status.available:
-        log.info("gpu     %s", gpu_status.reason)
-    else:
-        log.warning("gpu     degraded: %s", gpu_status.reason)
 
     try:
         webui.build_ssl_context(cfg)
@@ -183,6 +184,7 @@ def main():
 
     ui.stop()
     orchestrator.terminate_encodes()
+    orchestrator.settle()
     store.close()
     instance_lock.release()
     log.info("stopped")

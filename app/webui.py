@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -80,8 +81,40 @@ HTML = "text/html; charset=utf-8"
 OPERATOR = {"id": None, "username": None}
 
 
+HANDSHAKE_TIMEOUT = 10
+REQUEST_TIMEOUT = 60
+MAX_BODY_BYTES = 1024 * 1024
+LOG_TAIL_BYTES = 256 * 1024
+
+
+#----- The listener
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, handler, context):
+        self.context = context
+        super().__init__(address, handler)
+
+    #----- wrapped without a handshake, so a silent client cannot stall the accept loop.
+    def get_request(self):
+        connection, address = self.socket.accept()
+        wrapped = self.context.wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
+        return wrapped, address
+
+    #----- a dropped connection is a debug line, not a traceback on stderr.
+    def handle_error(self, request, client_address):
+        log.debug("connection from %s dropped: %s", client_address[0], sys.exc_info()[1])
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "procrustes"
+    timeout = REQUEST_TIMEOUT
+
+    #----- the handshake runs here, in the request thread, under its own timeout.
+    def setup(self):
+        self.request.settimeout(HANDSHAKE_TIMEOUT)
+        self.request.do_handshake()
+        super().setup()
 
     @property
     def app(self):
@@ -196,6 +229,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path.rstrip("/")
         try:
             length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            return self._json(400, {"error": "body must be a JSON object"})
+        #----- refused unread, since the body is read before the session gate.
+        if length < 0 or length > MAX_BODY_BYTES:
+            return self._json(413, {"error": "body is larger than %d bytes" % MAX_BODY_BYTES})
+        try:
             body = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(body, dict):
                 raise ValueError("not an object")
@@ -203,19 +242,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "body must be a JSON object"})
 
         try:
-            #----- setup and login are the way in;  everything after the gate needs a session.
-            if path.startswith("/api/setup") or path == "/api/login":
-                return self._entry(path, body)
-            user = self._user()
-            if user is None:
-                return self._login_required()
-            if path == "/api/logout":
-                self.app.auth.logout(self._cookie_token())
-                return self._json(200, {"ok": True}, headers=self._clear_cookie())
-            if path.startswith("/api/account") or path.startswith("/api/users"):
-                return self._account(path, body, user)
+            return self._post(path, body)
         except authmod.AuthRefused as exc:
             return self._json(exc.status, {"error": str(exc)})
+        except Exception as exc:
+            log.exception("POST %s failed", path)
+            return self._json(500, {"error": str(exc)})
+
+    def _post(self, path, body):
+        #----- setup and login are the way in;  everything after the gate needs a session.
+        if path.startswith("/api/setup") or path == "/api/login":
+            return self._entry(path, body)
+        user = self._user()
+        if user is None:
+            return self._login_required()
+        if path == "/api/logout":
+            self.app.auth.logout(self._cookie_token())
+            return self._json(200, {"ok": True}, headers=self._clear_cookie())
+        if path.startswith("/api/account") or path.startswith("/api/users"):
+            return self._account(path, body, user)
 
         m = path.split("/")
         if path == "/api/settings":
@@ -451,8 +496,16 @@ class WebUI:
     def log_tail(self, lines=400):
         if not self.log_path or not os.path.isfile(self.log_path):
             return "no log file configured"
-        with open(self.log_path, errors="replace") as fh:
-            return "".join(fh.readlines()[-lines:])
+        with open(self.log_path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            start = max(0, size - LOG_TAIL_BYTES)
+            fh.seek(start)
+            text = fh.read().decode("utf-8", "replace")
+        found = text.splitlines(keepends=True)
+        #----- a seek into the file lands inside a line, and that partial line is dropped.
+        if start and found:
+            found = found[1:]
+        return "".join(found[-lines:])
 
     #----- Operator decisions
     def annotate(self, row, queue=None, progress=None):
@@ -558,7 +611,9 @@ class WebUI:
         if action in ("keep", "retry"):
             self.orchestrator.refresh_lookup(title_id)
             self.orchestrator.release_from_hold(title_id)
-            self.store.advance(title_id, state.DETECTED, "operator asked for a retry")
+            self.store.advance(
+                title_id, state.DETECTED, "operator asked for a retry", attempts=0, retry_after=None,
+            )
             self.store.place(title_id)
             return {"ok": True, "action": "requeued"}
         if action == "override":
@@ -569,7 +624,9 @@ class WebUI:
                 )
             self.store.update(title_id, overridden=1)
             self.orchestrator.release_from_hold(title_id)
-            self.store.advance(title_id, state.DETECTED, "operator overrode the gates")
+            self.store.advance(
+                title_id, state.DETECTED, "operator overrode the gates", attempts=0, retry_after=None,
+            )
             self.store.place(title_id)
             return {"ok": True, "action": "overridden and requeued"}
         if action == "discard":
@@ -588,6 +645,7 @@ class WebUI:
             self.store.advance(
                 title_id, state.DETECTED,
                 "operator identified the title as %s and asked for a retry" % summary,
+                attempts=0, retry_after=None,
             )
             self.store.place(title_id)
             log.info("operator identified title %s as %s and asked for a retry", title_id, summary)
@@ -596,10 +654,8 @@ class WebUI:
 
     def start(self):
         context = build_ssl_context(self.cfg)
-        self.httpd = ThreadingHTTPServer(("0.0.0.0", self.cfg.web_port), Handler)
-        self.httpd.socket = context.wrap_socket(self.httpd.socket, server_side=True)
+        self.httpd = Server(("0.0.0.0", self.cfg.web_port), Handler, context)
         self.httpd.app = self
-        self.httpd.daemon_threads = True
         self.thread = threading.Thread(
             target=self.httpd.serve_forever, name="webui", daemon=True
         )

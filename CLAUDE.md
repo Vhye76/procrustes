@@ -76,7 +76,7 @@ So copy in once, do everything on the encode mount, move out once.  Startup comp
 
 STAGING HAPPENS BEHIND THE ENCODER SLOT.  A title is staged by the pool thread that will encode it, so at most 'cpu_slots + gpu_slots + 1' job directories are held at once whatever 'max_jobs' says, and section 19's reclaim holds the encode area to that on disk.
 
-Admission control requires roughly 'encode_headroom' times the source size free before a job starts.  There is no guard for memory:  sizing CONTAINER_MEM is the operator's call and an OOM kill mid encode is an accepted failure mode.
+Admission control requires roughly 'encode_headroom' times the source size free before a job starts, beyond what running jobs are still owed.  Free space alone is the same figure for every thread admitted together, so each admitted job reserves its need in 'orchestrator._reserved' and an admission subtracts every other job's reservation less what its directory already holds.  There is no guard for memory:  sizing CONTAINER_MEM is the operator's call and an OOM kill mid encode is an accepted failure mode.
 
 ## 5.  Configuration
 
@@ -223,6 +223,8 @@ The 40 minute movie floor exists because a bonus featurette can qualify as a dis
 THE EXTRAS CHECK IS A VOCABULARY IN TWO STRENGTHS, KEYED ON POSITION.  'standards.EXTRAS_WORDS' (sample, trailer, featurette, deleted scenes, behind the scenes, making of, gag reel, bloopers, outtakes) flag anywhere in the file name as whole tokens.  'EXTRAS_SEGMENT_WORDS' (proof, bonus, extra, extras, interview, short) are ordinary words, so they flag only as a trailing segment after the year or a hyphen, as the whole stem, or as the parent folder's name;  an episode's title portion after a strong marker is exempt, and one after a weak number is not.  The vocabulary is guessit's.
 
 A HOLD MOVES THE FILE, AND SO DOES EVERY EXIT FROM HOLD.  'orchestrator._hold' is the one route into HELD, for gate failures and transient retries alike.  It moves the source under 'hold/' at its path relative to 'import/', so the folders the identity ladder reads travel with it, reserves the name through the same exclusive-create loop as quarantine, prunes the vacated 'import/' folders, and rewrites 'source_path'.  'orchestrator.release_from_hold' is the inverse:  Retry, Force, Identify and an expired backoff move the file back under 'import/' at the same relative path, prune the vacated 'hold/' folders and rewrite 'source_path' before the row returns to DETECTED, so the title re-runs from 'import/' and the watcher, which never scans 'hold/', finds the row already claiming the path;  Discard quarantines it.  'hold/' therefore holds exactly the titles awaiting a decision and is empty once every decision is made.  'paths.prune_source_folders' picks the root a departing source is under, 'import/' or 'hold/', so no move out of either leaves its folders behind.  Under DRY_RUN nothing moves.
+
+A RETRY HOLD IS THE ONLY HOLD THAT RELEASES ITSELF.  'Store.hold_for_retry' writes 'retry_after' and counts 'attempts', and 'due_for_retry' releases any HELD row whose 'retry_after' has passed.  'Store.hold' therefore clears 'retry_after', so the give-up hold and every gate hold wait for the operator, and Retry, Force and Identify reset both fields.
 
 THE OVERRIDE CLEARS EVERY GATE IT CAN REACH, AND A HELD TITLE STATES EVERY REASON IT WAS HELD.  Every gate evaluates in full and collects its verdicts, and 'overridden' is read at six gates:
 
@@ -465,6 +467,8 @@ A MOVIE INCUMBENT IS THE SAME CUT, OR THE PLAIN FILE A CLAIMED EDITION IS CHECKE
 
 THE LOOKUP KEYS ON THE PROVIDER ID, NOT ON THE TITLE.  Section 10 puts '[tmdbid-N]', '[imdbid-ttN]' and '[tvdbid-N]' into every library folder name, so an ID match is exact and survives any drift between a stored folder name and the current transform.  When both sides carry a TMDB id, that id alone decides;  otherwise any id both sides carry decides.  The transformed-name prefix match, 'Title (Year)' or 'Show (Year)', is the fallback, never takes a folder whose ids conflict, since two titles can share a name, and the route that matched is recorded in the stage detail.
 
+AN EPISODE INCUMBENT IS MATCHED ON ITS PARSED CODE, NEVER ON A SUBSTRING, since 'S01E10' sits inside 'S01E100'.  'orchestrator._episode_file' reads each file's code with 'episodes.parse_filename', skipping a weak number, and takes the file whose range equals the arrival's, otherwise the first whose range overlaps it, so a range file is the incumbent of either of its episodes.
+
 A MISS AND A GENUINELY NEW TITLE MUST NOT LOG THE SAME SENTENCE.  The COMPARED detail separates the outcomes per root, 'complete' and 'library':  not mounted, a folder count scanned with nothing matched, a match by provider ID, and a match by folder name.
 
 ### Cover art
@@ -478,6 +482,8 @@ Posters are cached under 'config/cache/posters' keyed by a hash of the URL and s
 ### Caching
 
 Lookups are cached on disk under 'config/cache'.  EVERY HTTP 200 IS CACHED WITHOUT EXPIRY, AND AN EMPTY SEARCH RESULT IS A 200, so a title held for "could not be resolved" would hold again identically.  A hold therefore never rests on a cached answer:  a title that does not resolve is identified once more inside 'Client.fresh', a thread-local context the orchestrator enters around 'provider.identify', before it holds, and the best match is built inside it too.  Retry on any other hold runs its identification the same way, and counts as the fresh pass.  The fresh answers overwrite the cache.  INTERNET ACCESS IS REQUIRED:  a provider that cannot be reached raises ProviderError, treated as transient, retried five times over roughly 62 minutes with exponential backoff, then held with the reason written.
+
+THE EPISODE CATALOGUE IS READ AGAIN BEFORE NUMBERING DECIDES.  A cached season never gains an episode and never loses a placeholder title.  When no title matches, 'Provider._refreshed_catalogue' fetches the series record inside 'Client.fresh', then every season whose episode count differs from the cached catalogue's and the season the file names, and the match runs once more on the result.  Skipped when the identification is already a fresh pass.
 
 ### Episode order
 
@@ -629,7 +635,7 @@ Evaluated in order, first match wins.  'encode.select' is a pure function of the
 3  Dolby Vision RPU present             libx265    on any setting
 4  output_codec av1 and grainy          libsvtav1  CPU
 5  output_codec av1                     av1_qsv    GPU
-6  grainy                               libx265 aq-mode=4:tune=grain, or hevc_qsv per hevc_devices
+6  grainy                               libx265 aq-mode=4 -tune grain, or hevc_qsv per hevc_devices
 7  otherwise                            libx265 aq-mode=3, or hevc_qsv per hevc_devices
 ```
 
@@ -647,12 +653,12 @@ PASSTHROUGH MEANS NO VIDEO RE-ENCODE, NOT NO PROCESSING.  A passthrough title is
 
 ### x265 parameters
 
-Settled on a calibration batch.  THE DEFAULTS ARE NOT RETUNED IN CODE.  Every figure below is a per-kind setting on the Encoding group ('x265_preset', 'x265_crf', 'x265_aq_mode', 'x265_aq_mode_film', 'x265_tune_film', 'x265_psy_rd', 'x265_psy_rdoq', 'x265_deblock', 'x265_pix_fmt', and 'x265_extra_params' appended verbatim), so a deviation is made on the settings page and carried in every routed title's decision.  The registry's defaults are the constants in 'encode.py'.
+The clean path is settled on a calibration batch;  the grain path is unmeasured with the tune applied.  THE DEFAULTS ARE NOT RETUNED IN CODE.  Every figure below is a per-kind setting on the Encoding group ('x265_preset', 'x265_crf', 'x265_aq_mode', 'x265_aq_mode_film', 'x265_tune_film', 'x265_psy_rd', 'x265_psy_rdoq', 'x265_deblock', 'x265_pix_fmt', and 'x265_extra_params' appended verbatim), so a deviation is made on the settings page and carried in every routed title's decision.  The registry's defaults are the constants in 'encode.py'.
 
 ```
 libx265, preset slow, crf 18, pix_fmt yuv420p10le
 -x265-params <aq>:psy-rd=2.0:psy-rdoq=1.0:deblock=-1,-1
-aq = aq-mode=4:tune=grain on film sources, aq-mode=3 otherwise
+aq = aq-mode=4 on film sources, with -tune grain ahead of the params, aq-mode=3 otherwise
 ```
 
 HDR SIGNALLING TRAVELS INSIDE THE PARAMS STRING TOO.  For an HDR source 'x265_hdr_params' appends 'colorprim', 'transfer', 'colormatrix', 'range=limited', 'hdr10=1', 'master-display' from the ST 2086 figures and 'max-cll' from the light levels, bitstream figures first.  The libx265 wrapper carries all of that through on its own;  the params guard against a wrapper that stops doing so.  'hdr10-opt' is NOT passed:  it changes chroma QP offsets and is a tuning decision.
@@ -664,6 +670,8 @@ KNOWN ISSUE:  'x265_dv_vbv_kbps' IS AN UNMEASURED RATE CAP, THE ONLY CAP IN THE 
 THE THREADING FIGURE IS NOT PART OF THAT TUNING.  'pools=' is appended to '-x265-params', and 'lp=' to '-svtav1-params', from 'encode_threads' divided by 'cpu_slots', autodetected from the cgroup quota when the setting is 0.
 
 USE tune=grain ON FILM SOURCES.  x265 reads film grain as detail worth preserving and pays for it frame by frame, so plain 'aq-mode=3' on a grain-heavy source spends far more bits than on a clean one at the same CRF.  JUDGING FROM RELEASE YEAR IS NOT RELIABLE;  check the source.
+
+THE TUNE IS AN FFMPEG OPTION, NEVER A PARAMS ENTRY.  x265's parameter parser has no 'tune' key, so libx265 rejects 'tune=' inside '-x265-params' as an unknown option and encodes without it.  'build_command' passes 'x265_tune_film' as '-tune', and 'none' passes nothing.  The tune sets its values first and every entry in the params string overrides it.
 
 TEN GIGABYTES IS A GUIDE, NOT A LIMIT:  a prompt to check whether the grain tune was missed.  Raising CRF to pull a file under the number is the WRONG move;  the size is a preference, the quality target is not.
 
@@ -747,6 +755,8 @@ THE QSV PATH NEVER REBUILDS ITS FILTER GRAPH.  ffmpeg rebuilds the graph when a 
 ## 15.  Container remuxing
 
 NEVER use 'ffmpeg -map 0' when remuxing MP4 to MKV.  Many HandBrake MP4 rips carry a 'bin_data' QuickTime chapter stream that Matroska rejects outright.  Use '-map 0:v -map 0:a -map 0:s? -map_chapters 0'.  Dropping bin_data is lossless because the chapters live in the MP4 chapter atom and ffmpeg carries them into Matroska natively.  ALWAYS ASSERT THE CHAPTER COUNT IS PRESERVED;  'media._mp4_to_mkv' fails the remux when it changes.
+
+THE SUBTITLE CODEC IS CHOSEN PER STREAM, AND THE PATH BY THE PROBED FORMAT.  ffmpeg encodes a subtitle text to text or bitmap to bitmap, never bitmap to text, so one '-c:s srt' for the whole file fails on a PGS, VobSub or DVB stream.  'media.to_matroska' converts a stream whose codec is in 'media.TEXT_SUBTITLE_CODECS' to SRT and copies every other, and takes the AVI path on ffprobe's 'format_name', not the extension.
 
 Old Xvid and DivX AVI rips often need '-fflags +genpts -bsf:v mpeg4_unpack_bframes'.  Allow about 2 seconds of duration tolerance, not 1:  genpts recomputes timestamps and routinely lands a second either side with every packet preserved.  Compare packet counts to distinguish a damaged source from a bad remux:  an AVI header that over-claims frames drifts by exactly that count while nb_read_packets is identical in and out.
 
@@ -856,6 +866,8 @@ A JOB DIRECTORY IS LIVE ONLY WHILE A WORKER HOLDS IT.  '_work' adds its job id t
 
 ENCODES RUN UNDER A TRACKED SUBPROCESS AND ARE TERMINATED ON SHUTDOWN.  Otherwise the supervisor exits while ffmpeg keeps running, reparented to the init process and still writing into the encode area.
 
+A STOP LEAVES A RUNNING TITLE'S ROW WHERE IT IS.  'Orchestrator._halt' raises 'Stopped' at each stage boundary, and '_encode' raises it after a terminated encode;  '_run' returns without writing, and the title resumes at its stored stage on the next start, the path a killed process takes.  A stop is not a transient failure:  it moves nothing to 'hold/' and counts no attempt.  'main' waits in 'Orchestrator.settle' for the claims to clear before it closes the store.
+
 PUBLISHING IS ATOMIC.  'paths.publish_file' reserves the destination with 'O_CREAT | O_EXCL', copies into it, then replaces;  a check-then-act with 'os.path.exists' and 'shutil.move' races when the same film arrives twice under different release names.  Quarantine naming uses the same exclusive-create loop.
 
 ### Pools
@@ -877,7 +889,7 @@ EVERY MODULE LOGS WHAT IT DOES, and that is not shaped by testing.  Two tiers, s
 - 'info', the default.  What happened.  One line per meaningful action naming the title, the stage and the outcome, and why when a stage fails or degrades.  No command lines, no arithmetic, no per-gate working, no chatter for steps that cannot fail.
 - 'debug'.  Why.  Full command lines, per-gate comparisons, candidate scoring, measured figures against their thresholds, derived geometry, raw tool output.
 
-Logs go to stdout and to 'config/logs/procrustes.log', and the tail is served at '/api/logs'.  Every log line carries the title id where one exists.  A SIZE A PERSON READS IN A LOG LINE OR AN ERROR MESSAGE IS GB TO TWO DECIMALS, through 'paths.gb';  A SIZE ON A PAGE IS WHOLE GB ROUNDED DOWN, through the pages' 'gb()';  the API and the store carry bytes.
+Logs go to stdout and to 'config/logs/procrustes.log', a rotating file of 10 MiB with five kept, and the tail is served at '/api/logs' from the last 256 KiB of it.  Every log line carries the title id where one exists.  A SIZE A PERSON READS IN A LOG LINE OR AN ERROR MESSAGE IS GB TO TWO DECIMALS, through 'paths.gb';  A SIZE ON A PAGE IS WHOLE GB ROUNDED DOWN, through the pages' 'gb()';  the API and the store carry bytes.
 
 A POLL THAT FINDS NOTHING NEW IS NOT AN ACTION.  The watcher's 'already claims this path' line is a debug line.  ENCODED and VERIFIED each emit an info line carrying the same outcome text they write into the stage history.
 
@@ -997,6 +1009,10 @@ Section 30 carries the mechanism.  The login is in-app and optional:  the first 
 
 TLS DOES NOT CHANGE WHO CAN USE THE API.  The listener is HTTPS on 443 with no HTTP listener and no redirect;  TLS buys that the traffic, the password and the session cookie are not readable in transit, and the cookie is marked Secure.
 
+THE TLS HANDSHAKE RUNS IN THE REQUEST THREAD, UNDER A TIMEOUT.  A wrapped listening socket performs the handshake inside 'accept()' on the one serving thread, where a client that connects and sends nothing stalls every request and the healthcheck.  'webui.Server.get_request' wraps each accepted connection without a handshake and 'Handler.setup' completes it under 'HANDSHAKE_TIMEOUT';  'Handler.timeout' bounds each request after it.
+
+A HANDLER FAILURE IS A JSON 500 AND A LOGGED TRACEBACK, ON BOTH VERBS.  An exception that leaves 'http.server' closes the connection and prints to stderr, which reaches neither the page nor 'procrustes.log', so 'do_GET' and 'do_POST' each end in a catch-all.  A POST body is read before the session gate, so one over 'MAX_BODY_BYTES' answers 413 unread.
+
 THE CERTIFICATE IS SUPPLIED, NEVER GENERATED.  A missing, unreadable or malformed pair is logged and the supervisor exits non-zero before any listener is created, because a silent downgrade to HTTP would defeat the requirement;  with 'restart: unless-stopped' that is a restart loop, and that is the intended behaviour.
 
 THE CONTAINER DOES NOT VALIDATE THE CERTIFICATE IT IS GIVEN.  Do not add issuer or chain checks:  the operator owns what is mounted, and chain validation would reject a private-CA certificate.  The healthcheck probes '127.0.0.1' with verification disabled, because a certificate issued for the service hostname fails hostname verification against a loopback address, and the probe is testing liveness rather than identity.
@@ -1084,7 +1100,7 @@ THE LOGIN IS IN FRONT OF EVERY PAGE AND EVERY API ROUTE BUT FIVE.  'GET /api/hea
 
 THE FIRST RUN IS ONE STATE, 'auth_enabled' ON WITH NO USER ROW.  The page asks 'Require Authentication?'.  No stores 'auth_enabled' off.  Yes takes a username and a method, Password, OTP/Google Authenticator or MFA with both, enrols the authenticator inline, and 'Auth.setup' verifies every factor the chosen mode needs before the row is written.  'user_create' checks the count inside the store lock, so two first-run posts cannot both succeed.  No account is seeded and no default password exists;  the window before the first answer is open to whoever reaches the port, accepted because a seeded credential would be a wider exposure.
 
-THREE MODES PER USER, AND THE ROW'S MODE IS WHAT THE LOGIN CHECKS.  'password' needs a password hash, 'totp' needs a confirmed secret, 'both' needs both, and 'auth.mode_allowed' refuses a mode the row cannot satisfy.  The login form is one form for every mode, and the server ignores a factor the row does not require, so the page never reveals which factors a username needs.  Every failure answers 401 with the same body, 'login failed';  the reason goes to the log with the username and the address.  An unknown username is verified against a dummy hash so the two paths cost the same.
+THREE MODES PER USER, AND THE ROW'S MODE IS WHAT THE LOGIN CHECKS.  'password' needs a password hash, 'totp' needs a confirmed secret, 'both' needs both, and 'auth.mode_allowed' refuses a mode the row cannot satisfy.  The login form is one form for every mode, and the server ignores a factor the row does not require, so the page never reveals which factors a username needs.  Every failure answers 401 with the same body, 'login failed';  the reason goes to the log with the username and the address.  An unknown username, and a row whose mode needs no password, are each verified against a dummy hash, so every path costs one argon2 verification.
 
 ARGON2ID AT THE LIBRARY DEFAULTS, RECORDED AND NOT RETUNED.  'argon2.PasswordHasher()':  argon2id, three passes, 64 MiB, four lanes, a 32-byte hash and a 16-byte salt.  A stored hash that no longer matches those parameters is rehashed on the next successful password login.
 

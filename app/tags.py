@@ -269,7 +269,6 @@ def movie_identity(path):
     return None
 
 
-#----- The readiness gate
 def show_identity(path):
     try:
         root = read_tags(path)
@@ -293,6 +292,7 @@ def show_identity(path):
     return None
 
 
+#----- The readiness gate
 def check_movie(path, expected_title, required=CANONICAL_MOVIE):
     problems = []
     root = read_tags(path)

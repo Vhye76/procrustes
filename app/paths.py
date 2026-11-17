@@ -156,17 +156,6 @@ class Layout:
         except OSError:
             return None
 
-    def has_headroom(self, source_bytes, headroom):
-        need = int(source_bytes * float(headroom))
-        free = self.encode_free_bytes()
-        log.debug(
-            "admission check: need %s at headroom %s, %s free on %s",
-            gb(need), headroom, gb(free), self.encode,
-        )
-        if free < need:
-            log.info("admission deferred, encode area has %s free, needs %s", gb(free), gb(need))
-        return free >= need, need
-
     def job_dir(self, job_id):
         return self.assert_writable(os.path.join(self.encode, str(job_id)))
 

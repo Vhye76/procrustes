@@ -888,18 +888,48 @@ class Provider:
         })
         catalogue = []
         for number in numbers:
-            season = self.season(tmdb_id, number) or {}
-            for episode in season.get("episodes") or []:
-                if episode.get("episode_number") is None:
-                    continue
-                catalogue.append({
-                    "season": int(episode.get("season_number", number)),
-                    "episode": int(episode["episode_number"]),
-                    "title": str(episode.get("name") or "").strip(),
-                    "runtime": int(episode.get("runtime") or 0) or None,
-                })
+            catalogue.extend(self._season_entries(tmdb_id, number))
         log.debug("tmdb %s: %d episode(s) across %d season(s)", tmdb_id, len(catalogue), len(numbers))
         return catalogue
+
+    def _season_entries(self, tmdb_id, number):
+        season = self.season(tmdb_id, number) or {}
+        entries = []
+        for episode in season.get("episodes") or []:
+            if episode.get("episode_number") is None:
+                continue
+            entries.append({
+                "season": int(episode.get("season_number", number)),
+                "episode": int(episode["episode_number"]),
+                "title": str(episode.get("name") or "").strip(),
+                "runtime": int(episode.get("runtime") or 0) or None,
+            })
+        return entries
+
+    #----- past the cache:  the series record, then only the seasons whose episode count moved and the one the file names.
+    def _refreshed_catalogue(self, tmdb_id, catalogue, named_season=None):
+        with self.client.fresh():
+            found = self.details("tv", tmdb_id) or {}
+            listed = {
+                int(s["season_number"]): int(s.get("episode_count") or 0)
+                for s in found.get("seasons") or [] if s.get("season_number") is not None
+            }
+            held = episodemod.season_counts(catalogue)
+            stale = sorted(
+                number for number, count in listed.items()
+                if number == named_season or held.get(number, 0) != count
+            )
+            if not stale:
+                return None
+            refreshed = [e for e in catalogue if e["season"] not in stale]
+            for number in stale:
+                refreshed.extend(self._season_entries(tmdb_id, number))
+        refreshed.sort(key=lambda e: (e["season"], e["episode"]))
+        log.info(
+            "tmdb %s: season(s) %s read again past the provider cache, %d episode(s) listed against %d",
+            tmdb_id, ", ".join(str(n) for n in stale), len(refreshed), len(catalogue),
+        )
+        return refreshed
 
     def identify(self, row, container, kind):
         source = row["source_path"]
@@ -940,6 +970,17 @@ class Provider:
             source, catalogue, cutoff=self.title_cutoff(), extra=segment, show=resolved["show"],
         )
         max_range_span = self._figure("max_range_span", episodemod.MAX_RANGE_SPAN)
+        #----- a fresh pass is already past the cache, and a nested bypass would end it on exit.
+        if entry is None and not self.client._bypassing():
+            named = episodemod.parse_path(source, max_range_span=max_range_span)
+            refreshed = self._refreshed_catalogue(
+                resolved["tmdb"], catalogue, named["season"] if named else None,
+            )
+            if refreshed:
+                catalogue = refreshed
+                entry, how, score = episodemod.match_episode(
+                    source, catalogue, cutoff=self.title_cutoff(), extra=segment, show=resolved["show"],
+                )
         if entry is None:
             parsed = episodemod.parse_path(source, max_range_span=max_range_span)
             if parsed is None:
@@ -1021,7 +1062,7 @@ TITLE_WORD = "title word"
 EDITION_REMOVED = "edition words removed"
 
 
-#----- Name cleaning
+#----- Catalogue lookup
 def _catalogue_entry(catalogue, season, episode):
     for entry in catalogue:
         if entry["season"] == season and entry["episode"] == episode:
@@ -1029,7 +1070,7 @@ def _catalogue_entry(catalogue, season, episode):
     return None
 
 
-#----- Title matching under the section 9 rules
+#----- Identity records
 def _describe(ids):
     return " ".join("%s=%s" % (k, v) for k, v in ids.items())
 
@@ -1186,6 +1227,7 @@ def _carries(ids, pinned, candidate):
     return True
 
 
+#----- Title scoring
 def _name_score(title, wanted, name, contained=CONTAINED_SCORE):
     if titles.matches(name, title):
         return 1.0
@@ -1195,7 +1237,7 @@ def _name_score(title, wanted, name, contained=CONTAINED_SCORE):
     wanted = titles.match_key(wanted)
     if other == wanted:
         return 1.0
-    #----- 'Return of the Jedi' inside 'Star Wars: Episode VI – Return of the Jedi'.
+    #----- 'Return of the Jedi' inside 'Star Wars: Episode VI - Return of the Jedi'.
     if " %s " % wanted in " %s " % other:
         return contained
     return difflib.SequenceMatcher(None, wanted, other).ratio()
@@ -1339,6 +1381,7 @@ def _edition_of(source, origin=None, removed=False):
     return None
 
 
+#----- Name cleaning
 def _delimited(text, m):
     return (
         m.start() < m.start(1)

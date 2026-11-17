@@ -6,8 +6,8 @@ import threading
 import time
 import uuid
 
-from . import VERSION, audit, compare, encode, media, paths, probe as probemod, provider as providermod
-from . import standards, state, tags, titles
+from . import VERSION, audit, compare, encode, episodes, media, paths, probe as probemod
+from . import provider as providermod, standards, state, tags, titles
 from .settings import POOL_KEYS
 
 log = logging.getLogger("orchestrator")
@@ -133,6 +133,10 @@ class RetryLater(RuntimeError):
         self.stage = stage
 
 
+class Stopped(RuntimeError):
+    pass
+
+
 class Orchestrator:
     def __init__(self, cfg, layout, store, gpu_status, settings, provider=None):
         self.cfg = cfg
@@ -145,6 +149,7 @@ class Orchestrator:
         self._claims = {}
         self._claims_lock = threading.Lock()
         self._jobs = set()
+        self._reserved = {}
         self._jobs_lock = threading.Lock()
         self._reclaimed_at = 0.0
         self.workers = []
@@ -310,7 +315,7 @@ class Orchestrator:
                 row["id"], row["source_path"], (row["attempts"] or 0) + 1,
             )
             self.release_from_hold(row["id"])
-            self.store.advance(row["id"], state.DETECTED, "retry due")
+            self.store.advance(row["id"], state.DETECTED, "retry due", retry_after=None)
             self.store.place(row["id"])
 
     def requeue_resumable(self):
@@ -337,7 +342,7 @@ class Orchestrator:
 
     #----- Claiming, the store as the queue
     def _claim(self, pool):
-        #----- a claim is in memory only;  section 19's single instance is what makes that sufficient.
+        #----- a claim is in memory only, which one process per set of mounts makes sufficient.
         with self._claims_lock:
             for row in self.store.queue_rows():
                 if row["id"] in self._claims:
@@ -643,9 +648,32 @@ class Orchestrator:
                 self._release(title_id)
         log.debug("%s worker %d exiting", pool, index)
 
+    #----- Stopping
+    def _halt(self):
+        if self.stop_event.is_set():
+            raise Stopped("stopping")
+
+    #----- waits for every claim to clear, so no worker is mid-write when the store closes.
+    def settle(self, timeout=5):
+        deadline = time.time() + timeout
+        while True:
+            with self._claims_lock:
+                held = len(self._claims)
+            if not held:
+                return True
+            if time.time() >= deadline:
+                break
+            time.sleep(0.1)
+        log.info("stopping with %d title(s) still held by a worker, each resumes at its stored stage", held)
+        return False
+
+    #----- The run wrapper
     def _run(self, title_id, half):
         try:
             half(title_id)
+        #----- nothing is written:  the row keeps its stored stage and resumes there on the next start.
+        except Stopped:
+            log.info("title %s left at its stored stage, stopping", title_id)
         except Exception as exc:
             log.exception("title %s failed", title_id)
             #----- the row can be gone by now, and an exception raised here would end the worker thread.
@@ -661,14 +689,18 @@ class Orchestrator:
             return
         source = row["source_path"]
         try:
+            self._halt()
             container = self._probe(title_id, source)
             kind = self._classify(title_id, source, container)
             reasons = self._screen(title_id, source, container, kind)
+            self._halt()
             with self._phase(title_id, "identifying"):
                 identity, more = self._identify(title_id, container, kind, source)
             reasons += more
+            self._halt()
             with self._phase(title_id, "comparing"):
                 reasons += self._compare(title_id, container, identity, kind, source)
+            self._halt()
             if reasons:
                 raise HoldError(reasons)
             self._route(title_id, container, kind, source)
@@ -694,6 +726,7 @@ class Orchestrator:
         finally:
             with self._jobs_lock:
                 self._jobs.discard(job_id)
+                self._reserved.pop(job_id, None)
 
     def _work_job(self, title_id, row, job_id):
         source = row["source_path"]
@@ -702,14 +735,20 @@ class Orchestrator:
         try:
             profile = self.settings.profile(kind)
             container = row.get("probe") or probemod.probe(source, keep_langs=profile["keep_langs"]).container
-            workdir, work = self._stage(title_id, source, job_id, container, profile)
+            self._halt()
+            workdir, work = self._stage(title_id, source, job_id, container)
+            self._halt()
             work = self._remux(title_id, work, source, profile)
             if not self.cfg.dry_run:
                 container = probemod.probe(work, keep_langs=profile["keep_langs"]).container
+            self._halt()
             carry = self._tag(title_id, work, identity, kind)
             self._ready(title_id, work, identity, kind, profile)
+            self._halt()
             work = self._encode(title_id, work, workdir, container, kind, source, identity, carry, profile)
+            self._halt()
             self._verify(title_id, work, source, identity, kind, profile)
+            self._halt()
             self._publish(title_id, work, identity, kind)
             try:
                 self._retire(title_id, source, job_id)
@@ -784,7 +823,6 @@ class Orchestrator:
         return container
 
     def _classify(self, title_id, source, container):
-        from . import episodes
         kind = episodes.classify(source)
         self.store.update(title_id, kind=kind)
         return kind
@@ -1156,8 +1194,8 @@ class Orchestrator:
                 found[key] = match.group(1).lower()
         return found
 
-    @classmethod
     #----- returns (route, conflict);  a differing TMDB id conflicts even when another id agrees.
+    @classmethod
     def _read_folder_ids(cls, identity, name, keys):
         folder_ids = cls._folder_ids(name)
         shared = [key for key in keys if identity.get(key) and folder_ids.get(key)]
@@ -1168,8 +1206,8 @@ class Orchestrator:
             return "%sid-%s" % (agreeing[0], identity[agreeing[0]]), False
         return None, bool(shared)
 
-    @staticmethod
     #----- the same cut, or the folder's plain file as the candidate a claimed edition is checked against.
+    @staticmethod
     def _movie_file(folder, identity):
         edition = identity.get("edition")
         wanted = None
@@ -1226,11 +1264,9 @@ class Orchestrator:
     def _find_tv_incumbent(self, root, identity):
         prefix = "%s (%s)" % (titles.to_filename(identity.get("show") or ""), identity.get("show_year"))
         season = identity.get("season")
-        #----- a library file may be named with the range code or the single code.
-        codes = [titles.episode_code(season, identity.get("episode"), identity.get("episode_last"))]
-        single = titles.episode_code(season, identity.get("episode"))
-        if single not in codes:
-            codes.append(single)
+        first = identity.get("episode")
+        last = identity.get("episode_last")
+        wanted = titles.episode_code(season, first, last)
         by_name = None
         scanned = 0
         for name in sorted(os.listdir(root)):
@@ -1240,29 +1276,37 @@ class Orchestrator:
             scanned += 1
             matched, conflict = self._read_folder_ids(identity, name, ("tvdb", "tmdb"))
             if matched:
-                found, code = self._episode_file(folder, season, codes)
+                found, code = self._episode_file(folder, season, first, last)
                 if found:
                     return found, "matched on %s as %s" % (matched, code)
-                return None, "show matched on %s, %s not present" % (matched, codes[0])
+                return None, "show matched on %s, %s not present" % (matched, wanted)
             if by_name is None and not conflict and name.startswith(prefix):
                 by_name = folder
         if by_name is not None:
-            found, code = self._episode_file(by_name, season, codes)
+            found, code = self._episode_file(by_name, season, first, last)
             if found:
                 return found, "matched on folder name as %s, no provider id match" % code
         return None, "scanned %d folder(s), none matched" % scanned
 
     @staticmethod
-    def _episode_file(folder, season, codes):
+    def _episode_file(folder, season, first, last=None):
         season_dir = os.path.join(folder, titles.season_folder(season))
         if not os.path.isdir(season_dir):
             return None, None
-        entries = sorted(e for e in os.listdir(season_dir) if e.lower().endswith(".mkv"))
-        for code in codes:
-            for entry in entries:
-                if code in entry:
-                    return os.path.join(season_dir, entry), code
-        return None, None
+        low = int(first)
+        high = int(last) if last is not None else low
+        #----- an equal range wins;  otherwise the first overlapping one, so a range file answers for either of its episodes.
+        overlapping = None
+        for entry in sorted(e for e in os.listdir(season_dir) if e.lower().endswith(".mkv")):
+            parsed = episodes.parse_filename(os.path.splitext(entry)[0])
+            if parsed is None or parsed.get("weak") or parsed["season"] != int(season):
+                continue
+            code = titles.episode_code(parsed["season"], parsed["first"], parsed["last"])
+            if (parsed["first"], parsed["last"]) == (low, high):
+                return os.path.join(season_dir, entry), code
+            if overlapping is None and parsed["first"] <= high and parsed["last"] >= low:
+                overlapping = (os.path.join(season_dir, entry), code)
+        return overlapping or (None, None)
 
     #----- Routing, the last assessment step
     def _route(self, title_id, container, kind, source):
@@ -1382,19 +1426,34 @@ class Orchestrator:
         return media.detect_crop_for(path, video, container, self.settings.profile(None))
 
     #----- Staging, remux and tagging
-    def _stage(self, title_id, source, job_id, container, profile):
+    def _admit(self, title_id, job_id, size, waited):
+        need = int(size * float(self.settings.get("encode_headroom")))
+        with self._jobs_lock:
+            #----- a running job is still owed its reservation less what its directory already holds.
+            promised = 0
+            for other, reserved in self._reserved.items():
+                if other != job_id:
+                    held = paths.tree_bytes(os.path.join(self.layout.encode, other))
+                    promised += max(0, reserved - held)
+            free = self.layout.encode_free_bytes()
+            if free - promised >= need:
+                self._reserved[job_id] = need
+                return True
+        log.log(
+            logging.DEBUG if waited else logging.INFO,
+            "title %s waiting for encode space: needs %s, %s free, %s promised to running jobs",
+            title_id, paths.gb(need), paths.gb(free), paths.gb(promised),
+        )
+        return False
+
+    def _stage(self, title_id, source, job_id, container):
         size = container.get("size_bytes") or os.path.getsize(source)
-        ok, need = self.layout.has_headroom(size, profile["encode_headroom"])
         with self._phase(title_id, "waiting for encode space"):
-            while not ok and not self.stop_event.is_set():
-                log.info(
-                    "title %s waiting for encode space: need %s, have %s",
-                    title_id,
-                    paths.gb(need),
-                    paths.gb(self.layout.encode_free_bytes()),
-                )
-                self.stop_event.wait(30)
-                ok, need = self.layout.has_headroom(size, self.settings.get("encode_headroom"))
+            waited = False
+            while not self._admit(title_id, job_id, size, waited):
+                waited = True
+                if self.stop_event.wait(30):
+                    raise Stopped("stopped while waiting for encode space")
 
         workdir = self.layout.make_job_dir(job_id)
         work = os.path.join(workdir, os.path.basename(source))
@@ -1605,7 +1664,7 @@ class Orchestrator:
                 on_progress=self._progress_handler(title_id, total_frames),
             )
             if self.stop_event.is_set():
-                raise RetryLater("shutting down, encode cancelled")
+                raise Stopped("encode cancelled")
             if proc.returncode != 0:
                 raise RuntimeError(
                     "%s failed: %s" % (decision.encoder, (proc.stderr or "").strip()[-400:])
@@ -1828,7 +1887,6 @@ class Orchestrator:
         log.info("title %s quarantined %s: %s", title_id, os.path.basename(source), reason)
         return "quarantined"
 
-    #----- Library repair
     #----- Library repair copies and operator retries
     def refresh_lookup(self, title_id):
         self._fresh_lookups.add(title_id)
@@ -1844,19 +1902,22 @@ class Orchestrator:
                     "already in the pipeline as title %d at %s"
                     % (row["id"], row["stage"])
                 )
+        if self.cfg.dry_run:
+            log.info("DRY RUN would copy %s into import for repair", finding["path"])
+            return {"ok": True, "action": "dry run", "path": finding["path"]}
+        #----- the test and the record share the lock, so two requests cannot both start a copy.
         with self._imports_lock:
             record = self._imports.get(finding_id)
             if record and not record["done"] and record["error"] is None:
                 raise ValueError("copy already running for finding %d" % finding_id)
-        if self.cfg.dry_run:
-            log.info("DRY RUN would copy %s into import for repair", finding["path"])
-            return {"ok": True, "action": "dry run", "path": finding["path"]}
-        try:
-            destination = self.layout.import_destination(finding["path"])
-            total = os.path.getsize(finding["path"])
-        except OSError as exc:
-            raise ValueError(str(exc))
-        with self._imports_lock:
+            try:
+                destination = self.layout.import_destination(finding["path"])
+                total = os.path.getsize(finding["path"])
+            except OSError as exc:
+                raise ValueError(str(exc))
+            for other in self._imports.values():
+                if other["destination"] == destination and not other["done"] and other["error"] is None:
+                    raise ValueError("a copy to %s is already running" % destination)
             self._imports[finding_id] = {
                 "destination": destination,
                 "total": total,
