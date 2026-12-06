@@ -16,7 +16,7 @@ Video is encoded with x265 or SVT-AV1 on the CPU, or on an Intel or AMD GPU.  HE
   <WebUI>https://[IP]:[PORT:443]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/Vhye76/procrustes/main/templates/procrustes.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/Vhye76/procrustes/main/media/procrustes.png</Icon>
-  <ExtraParams>--cpus=2 --memory=2g</ExtraParams>
+  <ExtraParams/>
   <Requires>Internet access to TMDb and a TMDb API key.  An Intel or AMD GPU at /dev/dri for hardware encoding, optional;  NVIDIA is not supported.</Requires>
   <License>GPL-3.0</License>
   <Config Name="WebUI port" Target="443" Default="1491" Mode="tcp" Description="HTTPS port for the web UI." Type="Port" Display="always" Required="true" Mask="false">1491</Config>

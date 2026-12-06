@@ -43,10 +43,6 @@ services:
     ports:
       - "443:443"
 
-    #----- Kernel cgroup limits;  the encoder thread count autodetects from the CPU quota
-    cpus: ${CONTAINER_CPUS:-8}
-    mem_limit: ${CONTAINER_MEM:-16g}
-
     logging:
       driver: json-file
       options:

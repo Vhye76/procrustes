@@ -77,7 +77,7 @@ The source in 'import/' is read where it lies and never modified, so the first r
 
 STAGING HAPPENS BEHIND THE ENCODER SLOT.  A job directory is written by the pool thread that claimed the title, so at most 'cpu_slots + gpu_slots + 1' exist at once whatever 'max_jobs' says, and section 19's reclaim holds the disk to that.
 
-Admission control requires 'encode_headroom' times the source size free before a job starts, beyond what running jobs are still owed:  each admitted job reserves its need in 'orchestrator._reserved', and an admission subtracts every other job's reservation less what its directory already holds.  The default of 3.0 overstates the one-write need, which is at most the source size;  it is the operator's figure.  There is no memory guard:  sizing CONTAINER_MEM is the operator's call and an OOM kill mid encode is an accepted failure mode.
+Admission control requires 'encode_headroom' times the source size free before a job starts, beyond what running jobs are still owed:  each admitted job reserves its need in 'orchestrator._reserved', and an admission subtracts every other job's reservation less what its directory already holds.  The default of 3.0 overstates the one-write need, which is at most the source size;  it is the operator's figure.  There is no memory guard:  a memory limit is the operator's call, set in Extra Parameters or its compose and 'docker run' equivalents, and none ships;  an OOM kill mid encode is an accepted failure mode.
 
 ## 5.  Configuration
 

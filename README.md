@@ -163,13 +163,6 @@ Every module logs what it does.  At the default 'info' the log records one line 
 
 Six more are read directly by the modules that use them and are neither validated nor reported.  They exist to substitute a binary, not to configure the service:  FFPROBE, FFMPEG, MKVMERGE, MKVPROPEDIT, MKVEXTRACT and VAINFO.
 
-Two host-side values are consumed by the compose file rather than the container, and set the kernel cgroup limits:
-
-| Name | Default | Purpose |
-|---|---|---|
-| CONTAINER_CPUS | 8 | CPU quota;  the encoder thread count autodetects from it |
-| CONTAINER_MEM | 16g | memory ceiling;  nothing derives from it, it just has to be enough |
-
 Get RENDER_GID from the host that will run the container:
 
 ```
@@ -189,7 +182,7 @@ Every setting under Encoding except the passthrough codec list and the Dolby Vis
 | Pipeline | gpu_slots | 0 | GPU encode threads, QSV or VAAPI by the GPU found;  0 sends every encode to the CPU |
 | Pipeline | cpu_slots | 2 | CPU encode threads, each at the encoder thread count divided by this;  two gain little except on SD |
 | Pipeline | encode_headroom | 3.0 | multiple of source size that must be free in the encode area, beyond what running jobs are still owed, to admit a job |
-| Pipeline | encode_threads | 0 | 0 autodetects from the cgroup CPU quota |
+| Pipeline | encode_threads | 0 | 0 autodetects from the cgroup CPU quota, or the host's core count without one |
 | Pipeline | poll_interval | 15 | import watch interval in seconds;  the page refuses a value at or above mtime_quiet |
 | Pipeline | mtime_quiet | 30 | seconds a file must be untouched before it counts as stable |
 | Pipeline | job_reclaim_interval | 300 | seconds between passes that remove encode job directories no running title holds |
@@ -494,7 +487,9 @@ DRY_RUN logs every intended move, encode and quarantine and performs none of the
 
 ## Deploying
 
-Three routes, one container.  Every example below uses the same values:  host port 1491 to container port 443, PUID 99 and PGID 100, the container paths '/media', '/encode', '/config', '/library/movies' and '/library/tv', and limits of 2 CPUs and 2 GB of memory.  Replace each '/path/to/...' with a host path and change any value to suit the host;  raise the CPU and memory limits to what you give the encoder, since the encoder thread count follows the CPU limit.  None of them uses a GPU;  the GPU section below adds one.
+Three routes, one container.  Every example below uses the same values:  host port 1491 to container port 443, PUID 99 and PGID 100, and the container paths '/media', '/encode', '/config', '/library/movies' and '/library/tv'.  Replace each '/path/to/...' with a host path and change any value to suit the host.  None of them uses a GPU;  the GPU section below adds one.
+
+No route sets a CPU or memory limit, so the container uses every core and all the memory of the host, and the encoder thread count is the host's core count.  To limit it, add '--cpus=N --memory=Ng' to Extra Parameters on Unraid, the same two flags to 'docker run', or 'cpus:' and 'mem_limit:' to the compose service;  the encoder thread count then follows the CPU limit.  'encode_threads' on Application Settings sets the thread count directly under any limit.
 
 CI builds and publishes the image on a push to main that changes the container (the 'app' package, the icon, 'entrypoint.sh', 'Dockerfile' or '.dockerignore'), and on a manual run from the Actions tab.  The image is 'linux/amd64'.
 
@@ -525,8 +520,6 @@ services:
       #----- - /path/to/certs:/certs:ro
     ports:
       - "1491:443"
-    cpus: 2
-    mem_limit: 2g
     logging:
       driver: json-file
       options:
@@ -538,7 +531,7 @@ services:
 docker compose up -d
 ```
 
-The repository's own 'docker-compose.yml' is the same container with its host paths and limits read from a '.env' file:  copy '.env.example' to '.env', fill it in, and run the same command.
+The repository's own 'docker-compose.yml' is the same container with its host paths read from a '.env' file:  copy '.env.example' to '.env', fill it in, and run the same command.
 
 ### docker run
 
@@ -561,8 +554,6 @@ docker run -d \
   -v /path/to/movies:/library/movies:ro \
   -v /path/to/tv:/library/tv:ro \
   -p 1491:443 \
-  --cpus=2 \
-  --memory=2g \
   ghcr.io/vhye76/procrustes:latest
 ```
 
@@ -646,7 +637,7 @@ The Community Applications template carries every field below;  only the media r
 | TLS_CERT_FILE / TLS_KEY_FILE | TLS_CERT_FILE / TLS_KEY_FILE | fullchain.pem / privkey.pem | no | file names inside Certificates |
 | DRY_RUN | DRY_RUN | 0 | no | 1 changes nothing on disk |
 | LOG_LEVEL | LOG_LEVEL | info | no | 'debug' adds detail |
-| Extra Parameters | (advanced view) | --cpus=2 --memory=2g | no | CPU and memory limits;  raise them for faster encodes |
+| Extra Parameters | (advanced view) | empty | no | CPU and memory limits, for example '--cpus=8 --memory=16g';  empty uses the whole host |
 
 1.  Before you start:  get a TMDb API key (themoviedb.org, Settings, API);  pick the share for the media root and a cache or SSD path for the encode area.
 2.  Install:  Apps, search for 'procrustes', Install.
@@ -654,7 +645,7 @@ The Community Applications template carries every field below;  only the media r
     - Media root and Encode area, the two required paths.
     - Movies and TV library, if you have them.  To leave one out, empty its path and its LIBRARY_* field.
     - TLS_HOSTNAMES:  add the server's name and LAN address.
-    - Extra Parameters, in the advanced view:  raise '--cpus' and '--memory' to what you give the encoder.
+    - Extra Parameters, in the advanced view:  empty uses every core and all the memory of the host;  add '--cpus=N --memory=Ng' to limit it.
     - Apply.
 4.  First start:  open WebUI from the container's menu, 'https://<server>:1491/'.  Accept the browser's certificate warning, or mount your own certificate in Certificates.  Answer 'Require Authentication?' and create the first account.  Enter the TMDb key at the top of Application Settings;  nothing runs until it is saved.
 5.  Using it:
