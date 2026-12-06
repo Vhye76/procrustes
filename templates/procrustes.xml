@@ -9,7 +9,9 @@
   <Support>https://github.com/Vhye76/procrustes/issues</Support>
   <Project>https://github.com/Vhye76/procrustes</Project>
   <ReadMe>https://raw.githubusercontent.com/Vhye76/procrustes/main/README.md</ReadMe>
-  <Overview>Automatic media import, tag and encode pipeline.  Files dropped into the import folder are probed, screened against minimum standards, identified through TMDb, compared against the existing library, encoded with x265, SVT-AV1, Intel QSV or VAAPI on Intel and AMD GPUs, or passed through, tagged, verified and published to the complete folder.  Promotion into the libraries is manual;  the libraries are mounted read only.  A TMDb API key is required and is entered on the Application Settings page.  The web UI is HTTPS only, with a self-signed certificate generated when none is mounted.</Overview>
+  <Overview>Automatic media import, tag and encode pipeline.  Media files dropped into the import folder are probed, screened against minimum standards, identified, compared against what is already in the library, encoded or passed through, tagged, checked and moved to the complete folder.  Moving finished titles into the library is left to you;  the library is mounted read only.  A free TMDb API key is required to identify each title and to name and tag its files and folders.
+
+Video is encoded with x265 or SVT-AV1 on the CPU, or on an Intel or AMD GPU.  HEVC, AV1 and SD sources are not re-encoded, but are still remuxed to Matroska, stripped of non-English audio and subtitle tracks, given corrected track flags and tagged.  Files and folders are named and tagged for Jellyfin.</Overview>
   <Category>MediaApp:Video Tools:</Category>
   <WebUI>https://[IP]:[PORT:443]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/Vhye76/procrustes/main/templates/procrustes.xml</TemplateURL>
