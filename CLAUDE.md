@@ -1099,6 +1099,8 @@ Not in this repository, and adding them needs a decision rather than a commit:
 
 ONE EXCEPTION TO THE PACKAGING RULE, ADDED DELIBERATELY.  The Dockerfile carries 'net.unraid.docker.icon', inert on every other host, because a container with no icon makes the auto-refreshing Unraid Docker page fill the host's '/var/log' tmpfs with errors.  The icon lives at 'media/procrustes.png', a placeholder expected to be replaced.  THE SAME FILE IS THE DASHBOARD FAVICON.  The Dockerfile copies it into 'app/static/' and 'webui' serves it at '/favicon.ico' as 'image/png' with a day of cache;  the page declares it with a 'link rel=icon'.
 
+UNRAID HOST PATHS ARE '/mnt/data' OR '/mnt/cache', NEVER '/mnt/user'.  Every example and default in the README and 'templates/procrustes.xml' names a pool path, because modifying files through the '/mnt/user' user-share layer is unstable.
+
 ## 29.  Authentication
 
 THE LOGIN IS IN FRONT OF EVERY PAGE AND EVERY API ROUTE BUT FIVE:  'GET /api/health' for the healthcheck, 'GET /api/login' for whether authentication is on and the first account exists, 'POST /api/setup' and 'POST /api/setup/totp' for the first run, and 'POST /api/login'.  Everything else under '/api/' answers 401 '{"error": "login required"}' without a session, and every page in 'webui.PUBLIC_PAGES' serves 'login.html' in its place;  the favicon and 'webui.SHARED_ASSETS' are served to anyone.  'webui.Handler._user' is the one gate:  the session from the cookie, or the synthetic operator while authentication is off.

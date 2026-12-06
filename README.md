@@ -630,12 +630,12 @@ The Community Applications template carries every field below;  only the media r
 | Field | Container path or variable | Example | Required | Purpose |
 |---|---|---|---|---|
 | WebUI port | 443 | 1491 | yes | the host port for the HTTPS web UI |
-| Media root | /media | /mnt/user/media | yes | holds 'import', 'complete' and 'hold';  one share |
+| Media root | /media | /mnt/data/procrustes | yes | holds 'import', 'complete' and 'hold';  one share |
 | Encode area | /encode | /mnt/cache/procrustes-encode | yes | per-title work area;  a cache pool or SSD |
-| Config | /config | /mnt/user/appdata/procrustes | yes | database, logs, caches, certificate |
-| Movies library | /library/movies | /mnt/user/movies | no | read only |
-| TV library | /library/tv | /mnt/user/tv | no | read only |
-| Certificates | /certs | /mnt/user/appdata/certs | no | your own certificate and key;  without it one is generated |
+| Config | /config | /mnt/cache/appdata/procrustes | yes | database, logs, caches, certificate |
+| Movies library | /library/movies | /mnt/data/media/movies | no | read only |
+| TV library | /library/tv | /mnt/data/media/tv | no | read only |
+| Certificates | /certs | /mnt/cache/appdata/certs | no | your own certificate and key;  without it one is generated |
 | GPU | /dev/dri | /dev/dri | no | Intel or AMD GPU;  empty for CPU only |
 | RENDER_GID | RENDER_GID | the number from 'stat', below | no | group owning the render node;  empty for CPU only |
 | RENDER_NODE | RENDER_NODE | /dev/dri/renderD128 | no | a second GPU is renderD129 |
