@@ -949,7 +949,7 @@ A VERSION TAG IS APPLIED ONCE, TO THE FIRST BUILD OF THAT VERSION.  The workflow
 
 'VERSION' IN 'app/__init__.py' IS THE SINGLE DEFINITION.  Three consumers:  the provider User-Agent, built as 'procrustes/<VERSION> (+<repo url>)', the startup log line, and the 'version' field on '/api/status'.
 
-THE WORKFLOW RUNS ON EVERY PUSH TO MAIN, AND ON A MANUAL RUN FROM THE ACTIONS TAB.  GitHub starts one run per push, so a push carrying several commits builds the last of them.
+THE WORKFLOW RUNS ONLY ON A PUSH TO MAIN THAT CHANGES THE CONTAINER, AND ON A MANUAL RUN FROM THE ACTIONS TAB.  The push trigger's 'paths' list is what the build reads:  'app/**', 'media/procrustes.png', 'entrypoint.sh', 'Dockerfile' and '.dockerignore';  a push touching none of them, documentation, the template or the workflow itself, starts no run.  A file added to the build context goes on that list.  GitHub starts one run per push, so a push carrying several commits builds the last of them.
 
 ## 24.  Validation and testing
 

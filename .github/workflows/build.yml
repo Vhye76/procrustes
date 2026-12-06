@@ -3,6 +3,12 @@ name: build
 on:
   push:
     branches: [main]
+    paths:
+      - 'app/**'
+      - 'media/procrustes.png'
+      - 'entrypoint.sh'
+      - 'Dockerfile'
+      - '.dockerignore'
   workflow_dispatch:
 
 concurrency:

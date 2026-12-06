@@ -496,7 +496,7 @@ DRY_RUN logs every intended move, encode and quarantine and performs none of the
 
 Three routes, one container.  Every example below uses the same values:  host port 1491 to container port 443, PUID 99 and PGID 100, the container paths '/media', '/encode', '/config', '/library/movies' and '/library/tv', and limits of 2 CPUs and 2 GB of memory.  Replace each '/path/to/...' with a host path and change any value to suit the host;  raise the CPU and memory limits to what you give the encoder, since the encoder thread count follows the CPU limit.  None of them uses a GPU;  the GPU section below adds one.
 
-CI builds and publishes the image on every push to main, and on a manual run from the Actions tab.  The image is 'linux/amd64'.
+CI builds and publishes the image on a push to main that changes the container (the 'app' package, the icon, 'entrypoint.sh', 'Dockerfile' or '.dockerignore'), and on a manual run from the Actions tab.  The image is 'linux/amd64'.
 
 ### Docker Compose
 
