@@ -146,7 +146,7 @@ The transform runs one way.  A filename can always be derived from a tag;  a tag
 | TLS_HOSTNAMES | localhost,127.0.0.1 | comma-separated host names and addresses the generated certificate is issued for;  unused when a certificate is mounted |
 | PUID / PGID | required | identity the supervisor drops to;  enforced by 'entrypoint.sh', which refuses to start without both |
 | RENDER_GID | unset | supplementary group for /dev/dri, GPU off if unset |
-| RENDER_NODE | /dev/dri/renderD128 | render node the GPU probe and QSV encoder use |
+| RENDER_NODE | /dev/dri/renderD128 | render node the GPU probe and the GPU encoder use;  /dev/dri/renderD129 for a second GPU |
 | WEB_PORT | 443 | HTTPS only, there is no HTTP listener |
 | DRY_RUN | 0 | 1 logs every intended action and performs none |
 | LOCK_WAIT_TIMEOUT | 0 | seconds to wait for the instance lock, 0 waits indefinitely |
@@ -186,7 +186,7 @@ Every setting under Encoding except the passthrough codec list and the Dolby Vis
 |---|---|---|---|
 | TMDb | tmdb_api_key | unset | the TMDb API Key or API Read Access Token;  checked against TMDb on save, and nothing in the pipeline runs until it is set |
 | Pipeline | max_jobs | 5 | assessment workers:  probe, screen, identify, compare and route, ahead of any encode |
-| Pipeline | gpu_slots | 2 | GPU encode threads, av1_qsv and hevc_qsv |
+| Pipeline | gpu_slots | 0 | GPU encode threads, QSV or VAAPI by the GPU found;  0 sends every encode to the CPU |
 | Pipeline | cpu_slots | 2 | CPU encode threads, each at the encoder thread count divided by this;  two gain little except on SD |
 | Pipeline | encode_headroom | 3.0 | multiple of source size that must be free in the encode area, beyond what running jobs are still owed, to admit a job |
 | Pipeline | encode_threads | 0 | 0 autodetects from the cgroup CPU quota |
@@ -206,8 +206,10 @@ Every setting under Encoding except the passthrough codec list and the Dolby Vis
 | Encoding | x265_dv_vbv_kbps | 40000 | VBV pair on a Dolby Vision encode |
 | Encoding | svtav1_preset, svtav1_crf, svtav1_params, svtav1_pix_fmt | 4, 24, tune=0:film-grain=8, yuv420p10le | libsvtav1 |
 | Encoding | qsv_preset, qsv_global_quality | veryslow, 26 | av1_qsv |
-| Encoding | hevc_devices | both | per kind;  cpu, gpu or both:  the pools an HEVC encode may run on |
+| Encoding | hevc_devices | cpu | per kind;  cpu, gpu or both:  the pools an HEVC encode may run on |
 | Encoding | hevc_qsv_preset, hevc_qsv_global_quality | veryslow, 22 | hevc_qsv;  the quality figure is not x265's CRF scale |
+| Encoding | hevc_vaapi_qp | 22 | per kind;  constant QP for hevc_vaapi, unmeasured |
+| Encoding | av1_vaapi_qp | 100 | per kind;  constant QP for av1_vaapi on the 0 to 255 AV1 scale, unmeasured |
 | Probes | grain_threshold | 0.18 / 0.18 | denoise delta above which a source counts as grainy |
 | Probes | grain_sample_seconds, grain_sample_position | 20, 0.45 | the sample the grain and field probes decode |
 | Probes | grain_probe_crf, grain_probe_preset | 20, ultrafast | the two sample encodes the grain probe compares |
@@ -268,12 +270,12 @@ Evaluated in order, first match wins.
 2  SD source and encode_sd is off          PASSTHROUGH
 3  Dolby Vision RPU present                libx265    on any setting
 4  output_codec av1 and grainy             libsvtav1  CPU
-5  output_codec av1                        av1_qsv    GPU
-6  grainy                                  libx265 aq-mode=4 -tune grain, or hevc_qsv per hevc_devices
-7  otherwise                               libx265 aq-mode=3, or hevc_qsv per hevc_devices
+5  output_codec av1                        av1_qsv or av1_vaapi    GPU
+6  grainy                                  libx265 aq-mode=4 -tune grain, or hevc_qsv or hevc_vaapi per hevc_devices
+7  otherwise                               libx265 aq-mode=3, or hevc_qsv or hevc_vaapi per hevc_devices
 ```
 
-Gates 6 and 7 route to a pool rather than to one encoder.  'hevc_devices', per kind, is 'cpu' (libx265), 'gpu' (hevc_qsv on the media engine) or 'both' (the default):  a 'both' title is eligible for either pool, whichever thread is free first claims it, and that pool's encoder is bound at the claim, so a CPU and a GPU encode of HEVC run side by side and the queue drains at the sum of their rates.  The title's tile reads 'libx265 on cpu or hevc_qsv on gpu' until it is claimed and the encoder that ran afterwards.  A Dolby Vision title is eligible for the CPU alone.  The GPU output is the same HEVC Main 10 stream at the same geometry;  it is larger for the same picture, because the fixed-function encoder searches less per block than x265 does, and 'hevc_qsv_global_quality' is the setting that prices that trade.  A GPU encode, hevc_qsv or av1_qsv, keeps the filter chain it built for the first frame:  a source whose colour tags change partway through encodes normally, and one whose frame size, pixel format or aspect ratio changes partway through is not handled on the GPU path.
+Gates 6 and 7 route to a pool rather than to one encoder.  'hevc_devices', per kind, is 'cpu' (libx265, the default), 'gpu' (hevc_qsv or hevc_vaapi on the media engine) or 'both':  a 'both' title is eligible for either pool, whichever thread is free first claims it, and that pool's encoder is bound at the claim, so a CPU and a GPU encode of HEVC run side by side and the queue drains at the sum of their rates.  The title's tile reads 'libx265 on cpu or hevc_qsv on gpu' until it is claimed and the encoder that ran afterwards.  A Dolby Vision title is eligible for the CPU alone.  The GPU output is the same HEVC Main 10 stream at the same geometry;  it is larger for the same picture, because the fixed-function encoder searches less per block than x265 does, and 'hevc_qsv_global_quality' or 'hevc_vaapi_qp' is the setting that prices that trade.  A GPU encode keeps the filter chain it built for the first frame:  a source whose colour tags change partway through encodes normally, and one whose frame size, pixel format or aspect ratio changes partway through is not handled on the GPU path.
 
 x265 is the default because no Apple TV decodes AV1 in hardware.  AV1 is fully built and selectable per kind on the settings page, but the calibration batch has not been run, so the AV1 rate control values are starting points rather than settled ones.
 
@@ -281,7 +283,9 @@ Gate 3 exists because an AV1 re-encode discards the Dolby Vision RPU.  Those tit
 
 An HDR source that reaches an encoder carries its colour, mastering display and content light level into the x265 params, and a Dolby Vision source carries its RPU through with ffmpeg's native '-dolbyvision' and a VBV pair, no extraction tool involved.  In practice neither happens:  HDR and Dolby Vision material is HEVC, and gate 1 passes it through untouched.
 
-Gate 5 is the one that can produce an encoder the table does not name.  At startup 'vainfo' must report VAProfileAV1Profile0 with the encode entrypoint, and records VAProfileHEVCMain10 beside it;  a failed probe does not crash the container, it marks the GPU degraded, gate 5 then routes to libsvtav1 on the CPU instead of av1_qsv, and gates 6 and 7 fall back to the CPU when the HEVC profile is missing.  At the hevc default a degraded GPU changes nothing at all, which is the point:  the GPU cannot break the pipeline.  Every encode logs which encoder actually ran, so a GPU that has quietly stopped being used is visible rather than silent.
+The GPU encoder is QSV or VAAPI, chosen at startup.  'vainfo' reports the driver and whether VAProfileAV1Profile0 and VAProfileHEVCMain10 carry an encode entrypoint;  on Intel's iHD driver a two-frame QSV test encode decides whether oneVPL drives the GPU, and a GPU it does not drive, or any other driver, takes VAAPI.  A GPU that offers only the low-power entrypoint for a codec is encoded with '-low_power 1'.
+
+Gate 5 is the one that can produce an encoder the table does not name.  A failed probe does not crash the container, it marks the GPU degraded, gate 5 then routes to libsvtav1 on the CPU, and gates 6 and 7 fall back to the CPU when the HEVC profile is missing.  'gpu_slots' at 0, the default, has the same effect, with the router note saying so.  A title routed while 'gpu_slots' was above 0 keeps its GPU decision after the slots go to 0, and waits until they rise or it is retried.  At the hevc default a degraded GPU changes nothing at all, which is the point:  the GPU cannot break the pipeline.  Every encode logs which encoder actually ran, so a GPU that has quietly stopped being used is visible rather than silent.
 
 SD is the resolution class below 720p on the Media Standards page:  a display width under 'class_720_width' and a display height under 'class_720_height', computed from width times SAR over height, so an anamorphic PAL DVD rip is classified on what it actually displays rather than on its stored dimensions, and a 720p source wider than 16:9 is HD.
 
@@ -469,7 +473,7 @@ That is the whole of local validation.  The second needs 'argon2-cffi' and 'qrco
 docker build -t procrustes:local .
 ```
 
-The image build fails if ffmpeg lacks libx265, libsvtav1, av1_qsv or hevc_qsv, if its libx265 wrapper has no '-dolbyvision' option, if 'argon2' or 'qrcode' does not import, or if the image's openssl cannot generate and load the self-signed certificate the listener falls back to.  Those checks are deliberate:  they stop the image shipping while claiming encoders or capabilities it does not have.  If one ever fails, change where ffmpeg comes from rather than deleting the check.  The escalation order is av1_vaapi, then a pinned ffmpeg from Alpine's edge community repository.
+The image build fails if ffmpeg lacks libx265, libsvtav1, av1_qsv, hevc_qsv, av1_vaapi or hevc_vaapi, if its libx265 wrapper has no '-dolbyvision' option, if 'argon2' or 'qrcode' does not import, or if the image's openssl cannot generate and load the self-signed certificate the listener falls back to.  Those checks are deliberate:  they stop the image shipping while claiming encoders or capabilities it does not have.  If one ever fails, change where ffmpeg comes from rather than deleting the check.  The escalation is a pinned ffmpeg from Alpine's edge community repository.
 
 The image is the latest Alpine, everything from Alpine's own repositories, including the two Python modules the login uses, 'py3-argon2-cffi' and 'py3-qrcode';  the build gate asserts both import.  Those two are the only third-party Python code in the image, and the CI validate job installs the same two from PyPI so 'import app.main' runs on a bare runner.  The image is tagged with the version in 'app/__init__.py' on the first build of that version.
 
@@ -490,13 +494,186 @@ DRY_RUN logs every intended move, encode and quarantine and performs none of the
 
 ## Deploying
 
-Copy '.env.example' to '.env', fill in the host paths and RENDER_GID, and to supply a certificate uncomment CERT_PATH there and the '/certs' line in 'docker-compose.yml', then:
+Three routes, one container.  Every example below uses the same values:  host port 1491 to container port 443, PUID 99 and PGID 100, the container paths '/media', '/encode', '/config', '/library/movies' and '/library/tv', and limits of 2 CPUs and 2 GB of memory.  Replace each '/path/to/...' with a host path and change any value to suit the host;  raise the CPU and memory limits to what you give the encoder, since the encoder thread count follows the CPU limit.  None of them uses a GPU;  the GPU section below adds one.
+
+CI builds and publishes the image on every push to main, and on a manual run from the Actions tab.  The image is 'linux/amd64'.
+
+### Docker Compose
+
+```yaml
+services:
+  procrustes:
+    container_name: procrustes
+    image: ghcr.io/vhye76/procrustes:latest
+    restart: unless-stopped
+    environment:
+      PUID: 99
+      PGID: 100
+      MEDIA_ENCODE: /encode
+      MEDIA_CONFIG: /config
+      LIBRARY_MOVIES: /library/movies
+      LIBRARY_TV: /library/tv
+      TLS_HOSTNAMES: localhost,127.0.0.1,myserver,192.168.1.10
+      DRY_RUN: 0
+      LOG_LEVEL: info
+    volumes:
+      - /path/to/media:/media
+      - /path/to/fast/encode:/encode
+      - /path/to/appdata/procrustes:/config
+      - /path/to/movies:/library/movies:ro
+      - /path/to/tv:/library/tv:ro
+      #----- - /path/to/certs:/certs:ro
+    ports:
+      - "1491:443"
+    cpus: 2
+    mem_limit: 2g
+    logging:
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: "3"
+```
 
 ```
 docker compose up -d
 ```
 
-CI builds and publishes the image on every push to main, and on a manual run from the Actions tab.
+The repository's own 'docker-compose.yml' is the same container with its host paths and limits read from a '.env' file:  copy '.env.example' to '.env', fill it in, and run the same command.
+
+### docker run
+
+```
+docker run -d \
+  --name procrustes \
+  --restart unless-stopped \
+  -e PUID=99 \
+  -e PGID=100 \
+  -e MEDIA_ENCODE=/encode \
+  -e MEDIA_CONFIG=/config \
+  -e LIBRARY_MOVIES=/library/movies \
+  -e LIBRARY_TV=/library/tv \
+  -e TLS_HOSTNAMES=localhost,127.0.0.1,myserver,192.168.1.10 \
+  -e DRY_RUN=0 \
+  -e LOG_LEVEL=info \
+  -v /path/to/media:/media \
+  -v /path/to/fast/encode:/encode \
+  -v /path/to/appdata/procrustes:/config \
+  -v /path/to/movies:/library/movies:ro \
+  -v /path/to/tv:/library/tv:ro \
+  -p 1491:443 \
+  --cpus=2 \
+  --memory=2g \
+  ghcr.io/vhye76/procrustes:latest
+```
+
+### Rules for every route
+
+- The media root is one mount.  'import', 'complete', 'complete/.quarantine' and 'hold' are created inside it, so every move between them is a rename.
+- The encode and config mounts go with MEDIA_ENCODE and MEDIA_CONFIG:  keep both or remove both.  Removed, each is created inside the media root.  Config holds the database and has to be persistent.
+- A library is optional.  To leave one out, remove both its mount and its LIBRARY_* line;  a LIBRARY_* line naming a path that is not mounted stops the container at startup.  Without a library every arrival is treated as new.
+- Libraries are mounted read only.  Nothing is ever written to them;  finished titles wait in 'complete/' for you to move them.
+- TLS_HOSTNAMES lists the names and addresses you browse to, so the generated certificate carries them.  To use your own certificate, mount a folder at '/certs' holding 'fullchain.pem' and 'privkey.pem', or set TLS_CERT_FILE and TLS_KEY_FILE to its file names.
+- Set DRY_RUN to 1 to watch what the pipeline would do without moving, encoding or quarantining anything.
+
+### GPU
+
+GPU encoding is off by default and optional.  Intel and AMD GPUs are supported through QSV or VAAPI;  NVIDIA is not.
+
+```
+Intel Arc, Core Ultra iGPU          QSV      hevc_qsv, av1_qsv
+Intel 11th to 14th gen iGPU, DG1    QSV      hevc_qsv
+Intel 7th to 10th gen iGPU          VAAPI    hevc_vaapi
+Intel 6th gen and earlier           none     CPU, no HEVC Main 10 encode in hardware
+AMD discrete and APU                VAAPI    hevc_vaapi, and av1_vaapi where the GPU encodes AV1
+NVIDIA                              none     CPU, not supported
+```
+
+The table is what each family is expected to offer;  the startup probe decides on each host from what the driver reports, and the GPU pill in the header shows the result, with the backend and driver in its tooltip.  ONLY INTEL ARC IS TESTED.  Results on any other GPU, working or not, are welcome at https://github.com/Vhye76/procrustes/issues, with the GPU model and the 'gpu' line from the startup log.
+
+The host has to have the GPU's render node, '/dev/dri/renderD128' for the first GPU.  Find the group that owns it:
+
+```
+stat -c %g /dev/dri/renderD128
+```
+
+Intel and AMD take the same three additions;  the container picks QSV or VAAPI itself.
+
+Docker Compose, added to the service:
+
+```yaml
+    environment:
+      RENDER_GID: 105
+      #----- RENDER_NODE: /dev/dri/renderD129
+    devices:
+      - /dev/dri:/dev/dri
+```
+
+docker run, added before the image name:
+
+```
+  -e RENDER_GID=105 \
+  --device /dev/dri:/dev/dri \
+```
+
+Replace 105 with the number 'stat' printed.  Set RENDER_NODE only when the GPU to use is not the first, for example '/dev/dri/renderD129' for an AMD card beside an Intel iGPU.  Docker refuses to start a container whose '--device' path does not exist on the host, which is why the examples above leave these lines out.
+
+Then, on Application Settings in the web UI:
+
+- GPU encode slots ('gpu_slots'):  raise from 0, 2 for most GPUs.  At 0 every encode stays on the CPU.
+- HEVC devices ('hevc_devices'), per kind:  'gpu' to encode HEVC on the GPU only, or 'both' to let the CPU and the GPU each take the next title.
+- Output codec ('output_codec'), per kind:  'av1' only where the pill's tooltip shows AV1 hardware encode, otherwise AV1 encodes on the CPU.
+
+## Installing on Unraid
+
+The Community Applications template carries every field below;  only the media root and the encode area have to be filled in.
+
+| Field | Container path or variable | Example | Required | Purpose |
+|---|---|---|---|---|
+| WebUI port | 443 | 1491 | yes | the host port for the HTTPS web UI |
+| Media root | /media | /mnt/user/media | yes | holds 'import', 'complete' and 'hold';  one share |
+| Encode area | /encode | /mnt/cache/procrustes-encode | yes | per-title work area;  a cache pool or SSD |
+| Config | /config | /mnt/user/appdata/procrustes | yes | database, logs, caches, certificate |
+| Movies library | /library/movies | /mnt/user/movies | no | read only |
+| TV library | /library/tv | /mnt/user/tv | no | read only |
+| Certificates | /certs | /mnt/user/appdata/certs | no | your own certificate and key;  without it one is generated |
+| GPU | /dev/dri | /dev/dri | no | Intel or AMD GPU;  empty for CPU only |
+| RENDER_GID | RENDER_GID | the number from 'stat', below | no | group owning the render node;  empty for CPU only |
+| RENDER_NODE | RENDER_NODE | /dev/dri/renderD128 | no | a second GPU is renderD129 |
+| PUID / PGID | PUID / PGID | 99 / 100 | yes | Unraid's nobody:users |
+| MEDIA_ENCODE / MEDIA_CONFIG | MEDIA_ENCODE / MEDIA_CONFIG | /encode / /config | yes | leave as they are |
+| LIBRARY_MOVIES / LIBRARY_TV | LIBRARY_MOVIES / LIBRARY_TV | /library/movies / /library/tv | no | empty a field when its library path is empty |
+| TLS_HOSTNAMES | TLS_HOSTNAMES | localhost,127.0.0.1,tower,192.168.1.10 | no | names you browse to, for the generated certificate |
+| TLS_CERT_FILE / TLS_KEY_FILE | TLS_CERT_FILE / TLS_KEY_FILE | fullchain.pem / privkey.pem | no | file names inside Certificates |
+| DRY_RUN | DRY_RUN | 0 | no | 1 changes nothing on disk |
+| LOG_LEVEL | LOG_LEVEL | info | no | 'debug' adds detail |
+| Extra Parameters | (advanced view) | --cpus=2 --memory=2g | no | CPU and memory limits;  raise them for faster encodes |
+
+1.  Before you start:  get a TMDb API key (themoviedb.org, Settings, API);  pick the share for the media root and a cache or SSD path for the encode area.
+2.  Install:  Apps, search for 'procrustes', Install.
+3.  Fill in the template:
+    - Media root and Encode area, the two required paths.
+    - Movies and TV library, if you have them.  To leave one out, empty its path and its LIBRARY_* field.
+    - TLS_HOSTNAMES:  add the server's name and LAN address.
+    - Extra Parameters, in the advanced view:  raise '--cpus' and '--memory' to what you give the encoder.
+    - Apply.
+4.  First start:  open WebUI from the container's menu, 'https://<server>:1491/'.  Accept the browser's certificate warning, or mount your own certificate in Certificates.  Answer 'Require Authentication?' and create the first account.  Enter the TMDb key at the top of Application Settings;  nothing runs until it is saved.
+5.  Using it:
+    - Drop a video file, or a folder holding one, into the media root's 'import' folder.
+    - Watch it on the dashboard as it moves from Queue through Processing.
+    - Anything in Held needs a decision:  Retry, Force through, Identify or Discard.
+    - Finished titles land in 'complete/'.  Move them into your library yourself.
+    - Rejected files and replaced sources are in 'complete/.quarantine'.
+
+### GPU on Unraid
+
+The GPU needs its driver loaded on the server, so that '/dev/dri/renderD128' exists:  check with 'ls /dev/dri' in the Unraid terminal.
+
+- GPU:  set to '/dev/dri'.
+- RENDER_GID:  the number 'stat -c %g /dev/dri/renderD128' prints in the Unraid terminal.
+- RENDER_NODE, in the advanced view:  only for a second GPU, '/dev/dri/renderD129'.
+- Apply, then raise GPU encode slots on Application Settings and set HEVC devices and the output codec, as in the GPU section above.
+
+The same table applies:  Intel and AMD, ONLY INTEL ARC IS TESTED, and reports on any other GPU go to https://github.com/Vhye76/procrustes/issues.
 
 ## Version
 

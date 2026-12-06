@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>procrustes</Name>
+  <Repository>ghcr.io/vhye76/procrustes:latest</Repository>
+  <Registry>https://github.com/Vhye76/procrustes/pkgs/container/procrustes</Registry>
+  <Network>bridge</Network>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/Vhye76/procrustes/issues</Support>
+  <Project>https://github.com/Vhye76/procrustes</Project>
+  <ReadMe>https://raw.githubusercontent.com/Vhye76/procrustes/main/README.md</ReadMe>
+  <Overview>Automatic media import, tag and encode pipeline.  Files dropped into the import folder are probed, screened against minimum standards, identified through TMDb, compared against the existing library, encoded with x265, SVT-AV1, Intel QSV or VAAPI on Intel and AMD GPUs, or passed through, tagged, verified and published to the complete folder.  Promotion into the libraries is manual;  the libraries are mounted read only.  A TMDb API key is required and is entered on the Application Settings page.  The web UI is HTTPS only, with a self-signed certificate generated when none is mounted.</Overview>
+  <Category>MediaApp:Video Tools:</Category>
+  <WebUI>https://[IP]:[PORT:443]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/Vhye76/procrustes/main/templates/procrustes.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/Vhye76/procrustes/main/media/procrustes.png</Icon>
+  <ExtraParams>--cpus=2 --memory=2g</ExtraParams>
+  <Requires>Internet access to TMDb and a TMDb API key.  An Intel or AMD GPU at /dev/dri for hardware encoding, optional;  NVIDIA is not supported.</Requires>
+  <License>GPL-3.0</License>
+  <Config Name="WebUI port" Target="443" Default="1491" Mode="tcp" Description="HTTPS port for the web UI." Type="Port" Display="always" Required="true" Mask="false">1491</Config>
+  <Config Name="Media root" Target="/media" Default="" Mode="rw" Description="Holds import, complete, complete/.quarantine and hold.  Must be one mount so every move is a rename." Type="Path" Display="always" Required="true" Mask="false"></Config>
+  <Config Name="Encode area" Target="/encode" Default="" Mode="rw" Description="Per-title work area;  fast storage recommended." Type="Path" Display="always" Required="true" Mask="false"></Config>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/procrustes" Mode="rw" Description="state.db, the instance lock, caches, logs and the generated certificate.  Must be persistent." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/procrustes</Config>
+  <Config Name="Movies library" Target="/library/movies" Default="" Mode="ro" Description="Read only.  Leave empty together with LIBRARY_MOVIES to run without it." Type="Path" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="TV library" Target="/library/tv" Default="" Mode="ro" Description="Read only.  Leave empty together with LIBRARY_TV to run without it." Type="Path" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Certificates" Target="/certs" Default="" Mode="ro" Description="Optional.  A folder holding the certificate and key named below;  without it a self-signed pair is generated." Type="Path" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="GPU" Target="/dev/dri" Default="" Mode="" Description="Optional.  Intel or AMD GPU for hardware encoding, for example /dev/dri.  Also set RENDER_GID, and raise GPU slots on Application Settings." Type="Device" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="RENDER_NODE" Target="RENDER_NODE" Default="/dev/dri/renderD128" Mode="" Description="Render node the encoder uses;  /dev/dri/renderD129 for a second GPU." Type="Variable" Display="advanced" Required="false" Mask="false">/dev/dri/renderD128</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID the app runs as." Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID the app runs as." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>
+  <Config Name="RENDER_GID" Target="RENDER_GID" Default="" Mode="" Description="Optional.  Group ID owning the render node on the host, from 'stat -c %g /dev/dri/renderD128' in the Unraid terminal.  Empty disables GPU encoding." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="MEDIA_ENCODE" Target="MEDIA_ENCODE" Default="/encode" Mode="" Description="Container path of the encode area." Type="Variable" Display="advanced" Required="true" Mask="false">/encode</Config>
+  <Config Name="MEDIA_CONFIG" Target="MEDIA_CONFIG" Default="/config" Mode="" Description="Container path of the config area." Type="Variable" Display="advanced" Required="true" Mask="false">/config</Config>
+  <Config Name="LIBRARY_MOVIES" Target="LIBRARY_MOVIES" Default="/library/movies" Mode="" Description="Empty when the Movies library path is empty." Type="Variable" Display="always" Required="false" Mask="false">/library/movies</Config>
+  <Config Name="LIBRARY_TV" Target="LIBRARY_TV" Default="/library/tv" Mode="" Description="Empty when the TV library path is empty." Type="Variable" Display="always" Required="false" Mask="false">/library/tv</Config>
+  <Config Name="TLS_HOSTNAMES" Target="TLS_HOSTNAMES" Default="localhost,127.0.0.1" Mode="" Description="Names and addresses the self-signed certificate carries;  add the server's hostname and LAN address." Type="Variable" Display="always" Required="false" Mask="false">localhost,127.0.0.1</Config>
+  <Config Name="TLS_CERT_FILE" Target="TLS_CERT_FILE" Default="fullchain.pem" Mode="" Description="Certificate file name in the Certificates folder." Type="Variable" Display="advanced" Required="false" Mask="false">fullchain.pem</Config>
+  <Config Name="TLS_KEY_FILE" Target="TLS_KEY_FILE" Default="privkey.pem" Mode="" Description="Key file name in the Certificates folder." Type="Variable" Display="advanced" Required="false" Mask="false">privkey.pem</Config>
+  <Config Name="DRY_RUN" Target="DRY_RUN" Default="0" Mode="" Description="1 runs the pipeline without moving or removing anything." Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
+  <Config Name="LOG_LEVEL" Target="LOG_LEVEL" Default="info" Mode="" Description="info or debug." Type="Variable" Display="advanced" Required="false" Mask="false">info</Config>
+</Container>

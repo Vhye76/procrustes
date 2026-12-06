@@ -24,7 +24,9 @@ QSV_PRESET = "veryslow"
 QSV_GLOBAL_QUALITY = 26
 HEVC_QSV_PRESET = "veryslow"
 HEVC_QSV_GLOBAL_QUALITY = 22
-HEVC_DEVICES = "both"
+HEVC_VAAPI_QP = 22
+AV1_VAAPI_QP = 100
+HEVC_DEVICES = "cpu"
 
 PASSTHROUGH = "passthrough"
 ENCODE = "encode"
@@ -33,12 +35,29 @@ LIBX265 = "libx265"
 LIBSVTAV1 = "libsvtav1"
 AV1_QSV = "av1_qsv"
 HEVC_QSV = "hevc_qsv"
+AV1_VAAPI = "av1_vaapi"
+HEVC_VAAPI = "hevc_vaapi"
 
 CPU = "cpu"
 GPU = "gpu"
 
-DEVICE_BY_ENCODER = {LIBX265: CPU, LIBSVTAV1: CPU, AV1_QSV: GPU, HEVC_QSV: GPU}
+QSV = "qsv"
+VAAPI = "vaapi"
+
+DEVICE_BY_ENCODER = {
+    LIBX265: CPU, LIBSVTAV1: CPU,
+    AV1_QSV: GPU, HEVC_QSV: GPU, AV1_VAAPI: GPU, HEVC_VAAPI: GPU,
+}
 QSV_ENCODERS = (AV1_QSV, HEVC_QSV)
+VAAPI_ENCODERS = (AV1_VAAPI, HEVC_VAAPI)
+GPU_ENCODERS = {
+    QSV: {"av1": AV1_QSV, "hevc": HEVC_QSV},
+    VAAPI: {"av1": AV1_VAAPI, "hevc": HEVC_VAAPI},
+}
+
+
+def gpu_encoder(backend, codec):
+    return GPU_ENCODERS.get(backend or QSV, GPU_ENCODERS[QSV])[codec]
 
 
 #----- Field chains;  telecine removes one frame in five, interlaced keeps the count.
@@ -135,23 +154,29 @@ PARAM_KEYS = (
     "x265_psy_rd", "x265_psy_rdoq", "x265_deblock", "x265_pix_fmt", "x265_extra_params",
     "x265_dv_vbv_kbps", "svtav1_preset", "svtav1_crf", "svtav1_params", "svtav1_pix_fmt",
     "qsv_preset", "qsv_global_quality", "hevc_devices", "hevc_qsv_preset",
-    "hevc_qsv_global_quality", "threads_per_job",
+    "hevc_qsv_global_quality", "hevc_vaapi_qp", "av1_vaapi_qp", "threads_per_job",
 ) + rules.CLASS_KEYS
 
 
-def encoder_params(profile, render_node):
+def encoder_params(profile, render_node, low_power=None):
     out = {key: profile.get(key) for key in PARAM_KEYS}
     out["render_node"] = render_node
+    out["vaapi_low_power"] = dict(low_power or {})
     return out
 
 
 #----- The router
 def select(video, kind, profile, grain=None, gpu_available=True, override=None,
-           hevc_gpu_available=None):
+           hevc_gpu_available=None, gpu_backend=None, gpu_slots=None):
     #----- unset, HEVC hardware availability follows the AV1 probe.
     if hevc_gpu_available is None:
         hevc_gpu_available = gpu_available
-    decision = _select(video, kind, profile, grain, gpu_available, override, hevc_gpu_available)
+    gpu_why = "GPU unavailable"
+    if gpu_slots is not None and int(gpu_slots) <= 0:
+        gpu_available = hevc_gpu_available = False
+        gpu_why = "GPU slots are 0"
+    decision = _select(video, kind, profile, grain, gpu_available, override, hevc_gpu_available,
+                       gpu_backend, gpu_why)
     log.debug(
         "router gate %s: %s, %s",
         decision.gate, decision.encoder or "passthrough", decision.reason,
@@ -171,20 +196,21 @@ def describe(decision):
     return "gate %s: %s, %s" % (decision.gate, decision.encoder, decision.reason)
 
 
-def _hevc_pools(profile, hevc_gpu_available, notes):
+def _hevc_pools(profile, hevc_gpu_available, notes, gpu_backend=None, gpu_why="GPU unavailable"):
     policy = str(profile.get("hevc_devices") or HEVC_DEVICES).lower()
+    hw = gpu_encoder(gpu_backend, "hevc")
     if policy in (GPU, "both") and not hevc_gpu_available:
-        notes.append("GPU unavailable for HEVC, hevc_qsv fell back to libx265")
+        notes.append("%s for HEVC, %s fell back to libx265" % (gpu_why, hw))
         policy = CPU
     if policy == GPU:
-        return {GPU: HEVC_QSV}, "hevc_qsv on the gpu"
+        return {GPU: hw}, "%s on the gpu" % hw
     if policy == "both":
-        return {CPU: LIBX265, GPU: HEVC_QSV}, "hevc on the cpu or the gpu"
+        return {CPU: LIBX265, GPU: hw}, "hevc on the cpu or the gpu"
     return {CPU: LIBX265}, "x265"
 
 
 def _select(video, kind, profile, grain=None, gpu_available=True, override=None,
-            hevc_gpu_available=True):
+            hevc_gpu_available=True, gpu_backend=None, gpu_why="GPU unavailable"):
     override = override or {}
     notes = []
     log.debug(
@@ -236,8 +262,9 @@ def _select(video, kind, profile, grain=None, gpu_available=True, override=None,
                 grain=grain,
                 notes=notes,
             )
+        hw = gpu_encoder(gpu_backend, "av1")
         if not gpu_available:
-            notes.append("GPU unavailable, av1_qsv fell back to libsvtav1")
+            notes.append("%s, %s fell back to libsvtav1" % (gpu_why, hw))
             return Decision(
                 ENCODE,
                 5,
@@ -250,13 +277,13 @@ def _select(video, kind, profile, grain=None, gpu_available=True, override=None,
             ENCODE,
             5,
             "AV1 requested and source is not grainy",
-            encoder=AV1_QSV,
+            encoder=hw,
             grain=grain,
             notes=notes,
         )
 
     #----- the pools are eligibility, not a choice:  the pool that claims the title binds the encoder.
-    encoders, label = _hevc_pools(profile, hevc_gpu_available, notes)
+    encoders, label = _hevc_pools(profile, hevc_gpu_available, notes, gpu_backend, gpu_why)
     if grain:
         return Decision(
             ENCODE,
@@ -396,6 +423,11 @@ def build_command(decision, src, dst, container, params, keep_langs=None, crop=N
             raise ValueError("the decision carries no render node for %s" % decision.encoder)
         #----- a later frame whose properties differ goes through the graph built for the first frame.
         args +=["-init_hw_device", "qsv=hw:%s" % node, "-filter_hw_device", "hw", "-reinit_filter", "0"]
+    elif decision.encoder in VAAPI_ENCODERS:
+        node = params.get("render_node")
+        if not node:
+            raise ValueError("the decision carries no render node for %s" % decision.encoder)
+        args += ["-init_hw_device", "vaapi=hw:%s" % node, "-filter_hw_device", "hw", "-reinit_filter", "0"]
 
     #----- an AVI's packets can lack timestamps, which the copied audio needs.
     if "avi" in (container.get("format_name") or "").lower().split(","):
@@ -412,6 +444,8 @@ def build_command(decision, src, dst, container, params, keep_langs=None, crop=N
         filters.append(crop)
     if decision.encoder in QSV_ENCODERS:
         filters += ["format=p010le", "hwupload=extra_hw_frames=64"]
+    elif decision.encoder in VAAPI_ENCODERS:
+        filters += ["format=p010", "hwupload"]
     if filters:
         args += ["-vf", ",".join(filters)]
 
@@ -484,6 +518,23 @@ def build_command(decision, src, dst, container, params, keep_langs=None, crop=N
                 crf if crf is not None
                 else params.get("hevc_qsv_global_quality", HEVC_QSV_GLOBAL_QUALITY)
             ),
+        ]
+        if stamp:
+            args += _sdr_ffmpeg_colour_args(stamp)
+        elif hdr:
+            args += _ffmpeg_colour_args(*hdr)
+
+    elif decision.encoder in VAAPI_ENCODERS:
+        codec = "hevc" if decision.encoder == HEVC_VAAPI else "av1"
+        qp = params.get("%s_vaapi_qp" % codec, HEVC_VAAPI_QP if codec == "hevc" else AV1_VAAPI_QP)
+        args += ["-c:v", decision.encoder]
+        if codec == "hevc":
+            args += ["-profile:v", "main10"]
+        if (params.get("vaapi_low_power") or {}).get(codec):
+            args += ["-low_power", "1"]
+        args += [
+            "-rc_mode", "CQP",
+            "-global_quality", str(crf if crf is not None else qp),
         ]
         if stamp:
             args += _sdr_ffmpeg_colour_args(stamp)

@@ -625,12 +625,14 @@ Evaluated in order, first match wins.  'encode.select' is a pure function of the
 2  the source is SD                     PASSTHROUGH
 3  Dolby Vision RPU present             libx265    on any setting
 4  output_codec av1 and grainy          libsvtav1  CPU
-5  output_codec av1                     av1_qsv    GPU
-6  grainy                               libx265 aq-mode=4 -tune grain, or hevc_qsv per hevc_devices
-7  otherwise                            libx265 aq-mode=3, or hevc_qsv per hevc_devices
+5  output_codec av1                     av1_qsv or av1_vaapi    GPU
+6  grainy                               libx265 aq-mode=4 -tune grain, or the GPU's HEVC encoder per hevc_devices
+7  otherwise                            libx265 aq-mode=3, or the GPU's HEVC encoder per hevc_devices
 ```
 
-GATES 6 AND 7 NAME POOLS, NOT ONE ENCODER.  'hevc_devices', per kind, is 'cpu', 'gpu' or 'both';  the decision carries the eligible pools and an encoder per pool, and the claiming pool thread binds the encoder in '_encode' before ENCODING, rewriting the row's decision and encoder.  The split is made at the claim because a free slot is known only in the pick loop.  A 'both' title is counted in both pools' queue depth.  Dolby Vision lists the CPU alone.  'gpu' or 'both' without the HEVC encode profile on the render node falls to 'cpu' with a router note, the shape of gate 5's fallback.
+GATES 6 AND 7 NAME POOLS, NOT ONE ENCODER.  'hevc_devices', per kind, is 'cpu' (the default), 'gpu' or 'both';  the decision carries the eligible pools and an encoder per pool, and the claiming pool thread binds the encoder in '_encode' before ENCODING, rewriting the row's decision and encoder.  The split is made at the claim because a free slot is known only in the pick loop.  A 'both' title is counted in both pools' queue depth.  Dolby Vision lists the CPU alone.  'gpu' or 'both' without the HEVC encode profile on the render node falls to 'cpu' with a router note, the shape of gate 5's fallback.
+
+THE GPU ENCODER IS NAMED BY THE PROBED BACKEND, AND A GPU POOL TARGET OF 0 IS NO GPU.  'select' takes 'gpu_backend', 'qsv' or 'vaapi', and names gate 5's and the HEVC pools' GPU encoder through 'encode.gpu_encoder';  it takes the GPU pool's target, and at 0 it treats the GPU as unavailable, so gate 5 and the HEVC pools fall back with a note naming the slots.  'gpu_slots' defaults to 0 and no default uses a GPU.  A title routed while the target was above 0 keeps its GPU decision after a shrink, per section 5.
 
 GATE ORDER IS LOAD BEARING AND BREAKS SILENTLY IF DISTURBED.  A misrouted title produces a valid file with the wrong tradeoff, so after touching this function exercise one title per gate and read the resolved gate back from '/api/titles/<id>', corroborated against the output file's codec.
 
@@ -673,6 +675,15 @@ hevc_qsv    -profile:v main10 -preset veryslow -global_quality 22, p010le via hw
 ```
 
 'hevc_qsv_preset' and 'hevc_qsv_global_quality' are per-kind Encoding settings, separate from the av1_qsv pair because their quality scales differ.  'global_quality' IS NOT CRF:  an ICQ target where the driver supports one, a plain QP otherwise.  22 is settled for a clean 1080p source, unmeasured for grainy or HDR.  Colour goes through the ffmpeg flags, since a QSV encoder takes no params string.
+
+### VAAPI parameters
+
+```
+hevc_vaapi  -profile:v main10 -rc_mode CQP -global_quality 22, p010 via hwupload
+av1_vaapi   -rc_mode CQP -global_quality 100, p010 via hwupload
+```
+
+'hevc_vaapi_qp' and 'av1_vaapi_qp' are per-kind Encoding settings, unmeasured;  AV1's scale is 0 to 255.  A codec the driver lists only with 'VAEntrypointEncSliceLP' is encoded with '-low_power 1', carried in the decision's 'params' as 'vaapi_low_power'.  Colour goes through the ffmpeg flags, as on QSV, and the command carries '-reinit_filter 0' for the same reason.
 
 ### AV1 parameters
 
@@ -717,7 +728,7 @@ progressive  otherwise
 
 It runs in '_route' under the grain probe's semaphore, for encode decisions only.  ffprobe's 'field_order' is recorded and not consulted, because DVD headers routinely say 'progressive' over telecined content.  The decision carries 'fields', rebuilt at ENCODING;  a sidecar 'fields=' wins.
 
-THE THREE CHAINS, AHEAD OF THE CROP AND AHEAD OF THE QSV UPLOAD:
+THE THREE CHAINS, AHEAD OF THE CROP AND AHEAD OF THE GPU UPLOAD:
 
 ```
 telecine     fieldmatch,yadif=deint=interlaced,decimate    23.976 out of 29.97, one frame in five removed
@@ -725,7 +736,7 @@ interlaced   bwdif=mode=send_frame                         frame count kept
 progressive  nothing
 ```
 
-Fields are matched on the full stored frame, so the field filter precedes any crop;  on the QSV path the software filters run before 'format=p010le,hwupload'.
+Fields are matched on the full stored frame, so the field filter precedes any crop;  on a GPU path the software filters run before the 'format' and 'hwupload' pair.
 
 VERIFICATION KNOWS ABOUT THE FIFTH FRAME.  For a 'telecine' decision the expected packet count is four fifths of the source within one percent, noted 'telecine removed n of m frames', and 'total_frames' is scaled the same way.
 
@@ -737,11 +748,11 @@ MAPPING.  Explicit maps, never '-map 0', which hands a V_MJPEG cover-art track t
 
 THE SDR STAMP IS A VALUE, NOT A FLAG.  An untagged SDR source is stamped smpte170m only when it is SD;  an untagged HD source is stamped bt709, because a 601 matrix on a 1080p master shifts every saturated colour.  SD is 'encode.is_sd', the predicate router gate 2 uses.
 
-COLOUR FLAGS, AND THE FIX THAT MUST NOT BE GENERALISED.  On the x265 path ffmpeg's '-color_primaries', '-color_trc' and '-colorspace' suppress what '-x265-params' sets, so colour goes inside '-x265-params', with '-color_range tv' alongside.  hevc_qsv, av1_qsv and libsvtav1 take no colour through a params string, so there the three flags are the only mechanism.
+COLOUR FLAGS, AND THE FIX THAT MUST NOT BE GENERALISED.  On the x265 path ffmpeg's '-color_primaries', '-color_trc' and '-colorspace' suppress what '-x265-params' sets, so colour goes inside '-x265-params', with '-color_range tv' alongside.  hevc_qsv, av1_qsv, hevc_vaapi, av1_vaapi and libsvtav1 take no colour through a params string, so there the three flags are the only mechanism.
 
 DO NOT APPLY SDR COLOUR ASSUMPTIONS TO HDR MATERIAL.  The smpte170m stamping is WRONG for anything bt2020.
 
-THE QSV PATH NEVER REBUILDS ITS FILTER GRAPH.  ffmpeg rebuilds the graph when a decoded frame's size, pixel format, aspect, colour space or range changes, and a rebuilt graph cannot follow 'hwupload', whose output side takes software formats only.  So both QSV commands carry '-reinit_filter 0' ahead of '-i'.  A colour change is harmless, the output's colour flags being stamped from the probe;  a size, pixel-format or aspect change is unhandled, its outcome untested.  The software encoders keep the rebuild.
+THE GPU PATHS NEVER REBUILD THEIR FILTER GRAPH.  ffmpeg rebuilds the graph when a decoded frame's size, pixel format, aspect, colour space or range changes, and a rebuilt graph cannot follow 'hwupload', whose output side takes software formats only.  So every QSV and VAAPI command carries '-reinit_filter 0' ahead of '-i'.  A colour change is harmless, the output's colour flags being stamped from the probe;  a size, pixel-format or aspect change is unhandled, its outcome untested.  The software encoders keep the rebuild.
 
 ## 15.  Container remuxing
 
@@ -856,7 +867,7 @@ PUBLISHING IS ATOMIC.  'paths.publish_file' reserves the destination with 'O_CRE
 ### Pools
 
 ```
-GPU encode threads   2     av1_qsv and hevc_qsv
+GPU encode threads   0     QSV or VAAPI by the probed backend;  0 is the default and routes every encode to the CPU
 CPU encode threads   2     x265 preset slow and svt-av1 preset 4 both saturate the allotted cores
 passthrough threads  1     fixed;  the I/O-only path, bounded by the disk rather than a core
 ```
@@ -910,7 +921,7 @@ DOCKER IGNORE PATTERNS ARE PATH-PREFIX MATCHED FROM THE CONTEXT ROOT, NOT gitign
 
 Base 'alpine:latest'.  The image installs GNU 'coreutils', 'findutils' and 'bash', so nothing in the tooling meets busybox.
 
-Packages:  ffmpeg, mkvtoolnix, python3, py3-argon2-cffi, py3-qrcode, bash, coreutils, findutils, jq, ca-certificates, openssl, tini, su-exec, shadow, libcap, libcap-utils, libva, libva-utils, intel-media-driver, libvpl, onevpl-intel-gpu.  All Alpine packages;  nothing from PyPI.  'py3-qrcode' depends on 'py3-pillow' at the package level;  the SVG path the code uses never imports it.
+Packages:  ffmpeg, mkvtoolnix, python3, py3-argon2-cffi, py3-qrcode, bash, coreutils, findutils, jq, ca-certificates, openssl, tini, su-exec, shadow, libcap, libcap-utils, libva, libva-utils, intel-media-driver, libvpl, onevpl-intel-gpu, mesa-va-gallium.  All Alpine packages;  nothing from PyPI.  'py3-qrcode' depends on 'py3-pillow' at the package level;  the SVG path the code uses never imports it.
 
 '/usr/sbin/nologin' is a symlink the build creates, because Alpine's lives at '/sbin/nologin'.  'openssl' generates and reads section 25's self-signed certificate;  the standard library's 'ssl' loads a pair and cannot create one.
 
@@ -920,13 +931,15 @@ BINDING 443 AS A NON-ROOT PROCESS.  The build applies 'cap_net_bind_service' to 
 
 ### The build gate
 
-The build FAILS if ffmpeg lacks libx265, libsvtav1, av1_qsv or hevc_qsv.  DO NOT DELETE THIS CHECK IF IT FAILS.  The escalation order is av1_vaapi, the same hardware through VAAPI rather than oneVPL, then a pinned ffmpeg from Alpine's edge community repository.  Pick one at build time and record which in an image label; never let the runtime choose.  Alpine's ffmpeg carries all four, so no fallback is in use.
+The build FAILS if ffmpeg lacks libx265, libsvtav1, av1_qsv, hevc_qsv, av1_vaapi or hevc_vaapi.  DO NOT DELETE THIS CHECK IF IT FAILS.  The escalation is a pinned ffmpeg from Alpine's edge community repository, chosen at build time and recorded in an image label.  Alpine's ffmpeg carries all six, so no fallback is in use.
 
 THE GATE ALSO ASSERTS THE LIBX265 WRAPPER HAS '-dolbyvision', per section 14;  THAT 'argon2' AND 'qrcode' IMPORT, with argon2id available, since 'app/auth.py' imports both at module level;  AND THAT THE IMAGE'S OPENSSL GENERATES THE SELF-SIGNED PAIR:  the build calls 'tls.generate' and 'tls.load' on a throwaway directory, so an openssl that rejects those arguments fails the build and not the first start without a mounted certificate.
 
 ### Runtime GPU probe
 
-At startup, 'vainfo' must report VAProfileAV1Profile0 with VAEntrypointEncSlice, and VAProfileHEVCMain10 with the same entrypoint is recorded beside it as 'hevc_available'.  A failed probe does NOT crash:  it marks the GPU degraded and routes av1_qsv titles to libsvtav1, and a missing HEVC profile sends 'hevc_devices' of 'gpu' or 'both' to the CPU.  Every encode logs which encoder actually ran.
+At startup, 'vainfo' must report VAProfileAV1Profile0 with an encode entrypoint, and VAProfileHEVCMain10 with one is recorded beside it as 'hevc_available'.  A failed probe does NOT crash:  it marks the GPU degraded and routes AV1 titles to libsvtav1, and a missing HEVC profile sends 'hevc_devices' of 'gpu' or 'both' to the CPU.  Every encode logs which encoder actually ran.
+
+THE BACKEND IS MEASURED, NOT INFERRED FROM A GENERATION TABLE.  'gpu.probe' reads the driver from vainfo's 'Driver version:' line;  on Intel's iHD driver it runs a two-frame QSV test encode, hevc_qsv when HEVC is listed and av1_qsv otherwise, and 'backend' is 'qsv' when it passes and 'vaapi' otherwise, as for every other driver.  'intel-media-sdk' is not in Alpine, so an Intel part oneVPL does not drive takes VAAPI on iHD.  'LIBVA_DRIVER_NAME' is not set, so libva picks the driver by PCI id;  'mesa-va-gallium' is the AMD driver.  'libva-intel-driver' (i965) is not installed, because the parts it alone drives have no HEVC Main10 encode.  NVIDIA is not supported:  Alpine's ffmpeg has no NVENC and the NVIDIA user-space libraries are glibc builds that musl cannot load.
 
 ## 23.  Versioning and release tags
 

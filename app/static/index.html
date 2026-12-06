@@ -461,8 +461,7 @@ async function refresh() {
   catch (e) { return; }
 
   pill($("codec"), codecText(s.settings));
-  pill($("gpu"), s.gpu.available ? "gpu ready" : "gpu degraded",
-       s.gpu.available ? "ok" : "warn");
+  gpuPill($("gpu"), s.gpu);
   pill($("encode"), "encode " + gb(s.encode.free_bytes) + " free"
        + (s.encode.separate_filesystem ? "" : " (same fs)"),
        s.encode.separate_filesystem ? "" : "warn");

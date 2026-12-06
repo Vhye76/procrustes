@@ -1219,6 +1219,7 @@ class Orchestrator:
             video, kind, profile, grain=None,
             gpu_available=self.gpu.available, override=override,
             hevc_gpu_available=self.gpu.hevc_available,
+            gpu_backend=self.gpu.backend, gpu_slots=self.pools.target.get(encode.GPU, 0),
         )
         if not decision.is_passthrough:
             grain, fields = self._sample(
@@ -1231,6 +1232,7 @@ class Orchestrator:
                     video, kind, profile, grain=grain["grain"],
                     gpu_available=self.gpu.available, override=override,
                     hevc_gpu_available=self.gpu.hevc_available,
+                    gpu_backend=self.gpu.backend, gpu_slots=self.pools.target.get(encode.GPU, 0),
                 )
                 log.info(
                     "title %s grain probe %s: %s",
@@ -1245,7 +1247,9 @@ class Orchestrator:
                 decision.fields = override["fields"]
                 log.info("title %s field structure %s from the sidecar", title_id, decision.fields)
             #----- the parameters travel with the decision, so a settings change never reshapes a queued title.
-            decision.params = encode.encoder_params(profile, render_node=self.cfg.render_node)
+            decision.params = encode.encoder_params(
+                profile, render_node=self.cfg.render_node, low_power=self.gpu.low_power,
+            )
             self._dolby_vision_record(title_id, video, decision)
         log.info("title %s router %s", title_id, encode.describe(decision))
         for note in decision.notes:
@@ -1301,6 +1305,12 @@ class Orchestrator:
         if encoder == encode.HEVC_QSV:
             return "hevc_qsv preset %s quality %s" % (
                 p.get("hevc_qsv_preset"), p.get("hevc_qsv_global_quality"),
+            )
+        if encoder in encode.VAAPI_ENCODERS:
+            codec = "hevc" if encoder == encode.HEVC_VAAPI else "av1"
+            return "%s qp %s%s" % (
+                encoder, p.get("%s_vaapi_qp" % codec),
+                " low power" if (p.get("vaapi_low_power") or {}).get(codec) else "",
             )
         return ""
 
@@ -1550,7 +1560,7 @@ class Orchestrator:
 
         target = os.path.join(self.layout.job_dir(job_id), "encoded.mkv")
         try:
-            params = decision.params or encode.encoder_params(profile, render_node=self.cfg.render_node)
+            params = decision.params or encode.encoder_params(profile, render_node=self.cfg.render_node, low_power=self.gpu.low_power)
             cmd = encode.build_command(
                 decision, source, target, container, params,
                 keep_langs=profile["keep_langs"], crop=crop, crf=override.get("crf"),

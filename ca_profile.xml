@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<CommunityApplications>
+  <Profile>procrustes:  an automatic media import, tag and encode pipeline.  Files dropped into an import folder are probed, screened against minimum standards, identified through TMDb, compared against the existing library, encoded or passed through, tagged and published to a complete folder for manual promotion.  Libraries are mounted read only.  Support is through GitHub Issues.</Profile>
+  <Icon>https://raw.githubusercontent.com/Vhye76/procrustes/main/media/procrustes.png</Icon>
+  <WebPage>https://github.com/Vhye76/procrustes</WebPage>
+  <Forum>https://github.com/Vhye76/procrustes/issues</Forum>
+</CommunityApplications>

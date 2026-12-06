@@ -1,8 +1,7 @@
 FROM alpine:latest
 
 ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    LIBVA_DRIVER_NAME=iHD
+    PYTHONDONTWRITEBYTECODE=1
 
 #----- Base image and packages
 RUN set -eux; \
@@ -28,13 +27,14 @@ RUN set -eux; \
         intel-media-driver \
         libvpl \
         onevpl-intel-gpu \
+        mesa-va-gallium \
     ; \
     ln -sf /sbin/nologin /usr/sbin/nologin
 
 #----- Build gate:  the image must not ship claiming encoders it lacks
 RUN set -eux; \
     missing=""; \
-    for enc in libx265 libsvtav1 av1_qsv hevc_qsv; do \
+    for enc in libx265 libsvtav1 av1_qsv hevc_qsv av1_vaapi hevc_vaapi; do \
         ffmpeg -hide_banner -encoders 2>/dev/null | grep -q "[[:space:]]${enc}[[:space:]]" \
             || missing="${missing} ${enc}"; \
     done; \
@@ -42,11 +42,10 @@ RUN set -eux; \
         echo "BUILD GATE FAILED: ffmpeg in this image lacks:${missing}" >&2; \
         echo "Do NOT delete this check. It exists so the image cannot ship claiming" >&2; \
         echo "encoders it does not have. Escalate the ffmpeg source instead:" >&2; \
-        echo "  1. av1_vaapi   same hardware, VAAPI rather than oneVPL" >&2; \
-        echo "  2. ffmpeg from the alpine edge community repository, pinned" >&2; \
+        echo "  ffmpeg from the alpine edge community repository, pinned" >&2; \
         exit 1; \
     fi; \
-    ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "libx265|libsvtav1|av1_qsv|hevc_qsv|av1_vaapi"; \
+    ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "libx265|libsvtav1|av1_qsv|hevc_qsv|av1_vaapi|hevc_vaapi"; \
     if ! ffmpeg -hide_banner -h encoder=libx265 2>/dev/null | grep -q "^  -dolbyvision"; then \
         echo "BUILD GATE FAILED: this ffmpeg's libx265 wrapper has no -dolbyvision option," >&2; \
         echo "so a Dolby Vision RPU cannot be carried through an encode. Needs ffmpeg 7.1 or later." >&2; \

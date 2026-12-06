@@ -26,6 +26,10 @@ function pill(el, text, cls) {
   el.textContent = text;
   el.className = "pill" + (cls ? " " + cls : "");
 }
+function gpuPill(el, gpu) {
+  pill(el, gpu.available ? "gpu ready" : "gpu degraded", gpu.available ? "ok" : "warn");
+  el.title = [gpu.backend, gpu.driver, gpu.reason].filter(Boolean).join("\n");
+}
 function libPill(el, label, lib) {
   el.style.display = lib ? "" : "none";
   if (!lib) return;
