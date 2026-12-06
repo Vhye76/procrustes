@@ -945,7 +945,9 @@ THE BACKEND IS MEASURED, NOT INFERRED FROM A GENERATION TABLE.  'gpu.probe' read
 
 'x.0.0' is a release.  '0.x.0' is the implementation of new features.  '0.0.x' is a bug fix.  The current version is 'VERSION' in 'app/__init__.py'.
 
-A VERSION TAG IS APPLIED ONCE, TO THE FIRST BUILD OF THAT VERSION.  The workflow reads 'VERSION' from 'app/__init__.py' and stamps 'org.opencontainers.image.version' from it on every build.  Before tagging it asks GHCR for the version's manifest:  a 404 adds the version tag, a 200 leaves the tag where it is, and any other answer fails the job, so a registry error is never read as an absent tag.  THE REQUEST ACCEPTS THE OCI INDEX AND MANIFEST LIST TYPES, without which GHCR answers 404 for a published multi-platform tag.  'latest' moves on every build, so a build on an unincremented version is 'latest' with the previous build's version label.  Runs share one concurrency group, so two never both find the tag absent and push it.  The repository does not use git tags.
+A VERSION TAG IS APPLIED ONCE, TO THE FIRST BUILD OF THAT VERSION.  The workflow reads 'VERSION' from 'app/__init__.py' and stamps 'org.opencontainers.image.version' from it on every build.  Before tagging it asks each registry for the version, GHCR for its manifest and Docker Hub for its tag, and decides per registry:  a 404 adds the version tag, a 200 leaves the tag where it is, and any other answer fails the job, so a registry error is never read as an absent tag.  THE REQUEST ACCEPTS THE OCI INDEX AND MANIFEST LIST TYPES, without which GHCR answers 404 for a published multi-platform tag.  'latest' moves on every build, so a build on an unincremented version is 'latest' with the previous build's version label.  Runs share one concurrency group, so two never both find the tag absent and push it.  The repository does not use git tags.
+
+EVERY BUILD IS PUSHED TO DOCKER HUB AS WELL, AT THE SAME OWNER AND NAME, 'docker.io/vhye76/procrustes', with the same tags as GHCR.  Community Applications reads a ghcr.io image's 'Last Update' from Docker Hub's 'last_updated' for that path, which only a push sets.  The template and the README still pull from GHCR.  The workflow logs in with the 'DOCKERHUB_USERNAME' and 'DOCKERHUB_TOKEN' repository secrets.
 
 'VERSION' IN 'app/__init__.py' IS THE SINGLE DEFINITION.  Three consumers:  the provider User-Agent, built as 'procrustes/<VERSION> (+<repo url>)', the startup log line, and the 'version' field on '/api/status'.
 
@@ -1094,7 +1096,7 @@ Not in this repository, and adding them needs a decision rather than a commit:
 - Any write path into a media library.  See section 2.
 - YouTube.  Those rips are organised by hand and no naming, tagging or encoding standard applies.
 - Music.  No standards are defined for it anywhere yet.
-- Host-specific packaging.  No Unraid Community Applications template, no Docker Hub mirror.  The deliverable is the image plus a reference compose file that runs anywhere with Docker and a render node.
+- Host-specific packaging.  No Unraid Community Applications template.  The deliverable is the image plus a reference compose file that runs anywhere with Docker and a render node.
 - The workstation scripts.  They live in their own tree and continue to run there unchanged.
 
 ONE EXCEPTION TO THE PACKAGING RULE, ADDED DELIBERATELY.  The Dockerfile carries 'net.unraid.docker.icon', inert on every other host, because a container with no icon makes the auto-refreshing Unraid Docker page fill the host's '/var/log' tmpfs with errors.  The icon lives at 'media/procrustes.png', a placeholder expected to be replaced.  THE SAME FILE IS THE DASHBOARD FAVICON.  The Dockerfile copies it into 'app/static/' and 'webui' serves it at '/favicon.ico' as 'image/png' with a day of cache;  the page declares it with a 'link rel=icon'.

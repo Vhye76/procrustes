@@ -41,7 +41,7 @@ jobs:
           version="$(python3 -c 'from app import VERSION; print(VERSION)')"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-#----- Build and publish to GHCR
+#----- Build and publish to GHCR and Docker Hub
   image:
     needs: validate
     runs-on: ubuntu-latest
@@ -57,7 +57,12 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Whether the version tag is already published
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Whether the version tag is already published on GHCR
         id: published
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -75,6 +80,19 @@ jobs:
             404) echo "absent=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "::error::GHCR answered $code for $VERSION"; exit 1 ;;
           esac
+      - name: Whether the version tag is already published on Docker Hub
+        id: published_hub
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' \
+            "https://hub.docker.com/v2/repositories/$owner/procrustes/tags/$VERSION")"
+          case "$code" in
+            200) echo "absent=false" >> "$GITHUB_OUTPUT"; echo "::notice::$VERSION is already published on Docker Hub, the version tag is left where it is" ;;
+            404) echo "absent=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Docker Hub answered $code for $VERSION"; exit 1 ;;
+          esac
       - id: meta
         uses: docker/metadata-action@v6
         with:
@@ -85,12 +103,22 @@ jobs:
             type=sha,format=short
           labels: |
             org.opencontainers.image.version=${{ needs.validate.outputs.version }}
+      - id: meta_hub
+        uses: docker/metadata-action@v6
+        with:
+          images: docker.io/${{ github.repository_owner }}/procrustes
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ needs.validate.outputs.version }},enable=${{ steps.published_hub.outputs.absent }}
+            type=sha,format=short
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: |
+            ${{ steps.meta.outputs.tags }}
+            ${{ steps.meta_hub.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
