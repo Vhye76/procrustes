@@ -13,6 +13,10 @@ MIN_KBPS = {SD: 1000, HD720: 2000, HD1080: 4000, UHD: 8000}
 MAX_SIZE_GB = 10
 STATS_RATIO_MIN = 0.5
 STATS_RATIO_MAX = 1.5
+MAX_MISSING_S = 5
+MAX_GAP_S = 5
+#----- looser than the other two:  complete releases carry audio that ends seconds before or after the picture.
+MAX_SHORT_S = 30
 
 AT_LEAST = "at least"
 AT_MOST = "at most"
@@ -94,6 +98,9 @@ COLUMNS = (
     Column("subtitle_forced_tracks", "forced subtitle tracks", NUMBER, gate=7),
     Column("pedigree", "source pedigree", TEXT, gate=8),
     Column("runtime_min", "runtime", NUMBER, "min"),
+    Column("missing_s", "missing from the end", NUMBER, "s"),
+    Column("gap_s", "longest gap", NUMBER, "s"),
+    Column("short_s", "track shortfall", NUMBER, "s"),
     Column("gb", "file size", NUMBER, "GB"),
     Column("pal_speedup", "PAL speed-up", BOOL),
     Column("kept_audio", "kept-language audio", BOOL),
@@ -212,6 +219,15 @@ EXPLICIT = (
     Rule("episode_runtime", "Episode runtime",
          "Video stream running time in minutes;  0 applies no floor.",
          "runtime_min", AT_LEAST, value_key="min_runtime_min", kind="tv"),
+    Rule("missing_end", "Missing from the end",
+         "Seconds between the last packet of any track and the duration the container states;  measured on arrivals only.",
+         "missing_s", AT_MOST, value_key="max_missing_s"),
+    Rule("longest_gap", "Longest gap",
+         "Longest stretch with no packets inside the video or a kept audio track;  measured on arrivals only.",
+         "gap_s", AT_MOST, value_key="max_gap_s"),
+    Rule("track_shortfall", "Track shortfall",
+         "Seconds the video or a kept audio track starts late or ends early against the others;  measured on arrivals only.",
+         "short_s", AT_MOST, value_key="max_short_s"),
     Rule("letterbox_bars", "Letterbox bars",
          "Baked-in bars measured by cropdetect on 16:9 and 4:3 frames;  also the least bar height cropdetect reports.",
          "letterbox_px", AT_MOST, value_key="letterbox_bars_px"),
@@ -281,7 +297,8 @@ EXPLICIT = (
     Rule("hdr_declaration", "HDR declaration gap",
          "The container declares every HDR figure the bitstream carries.",
          "hdr_declaration_gap", PASSES, repairable=True,
-         checks=("mastering display", "content light level"), fixed="none"),
+         checks=("mastering display", "content light level", "color primaries", "color transfer", "color space"),
+         fixed="none"),
 )
 
 #----- one rule per remaining column, shipped ignored with an empty standard until the operator sets one.

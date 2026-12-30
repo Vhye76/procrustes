@@ -186,8 +186,14 @@ def _component_rows(path, kind):
 def _hdr_rows(video):
     rows = []
     gap = set(video.get("hdr_declaration_gap") or [])
-    for tag in ("color_primaries", "color_transfer", "color_space"):
-        rows.append(_row(tag.replace("_", " "), video.get(tag), video.get(tag), True, REPAIR_NONE, "container"))
+    wrong = probemod.colour_mismatch(video)
+    declared_colour = video.get("colour_declared") or {}
+    for tag in probemod.COLOUR_KEYS:
+        ok = tag not in wrong
+        rows.append(_row(
+            tag.replace("_", " "), video.get(tag), declared_colour.get(tag), ok,
+            REPAIR_NONE if ok else REPAIR_HDR, "bitstream",
+        ))
     for key, label in HDR_ROWS:
         if key == "dolby_vision":
             declared = "present" if video.get("dolby_vision") else "absent"
@@ -276,7 +282,7 @@ def assess(path, kind, profile=None):
         ratio > tags.STATS_RATIO_FLOOR, REPAIR_STATS,
     ))
 
-    if video.get("hdr"):
+    if video.get("hdr") or video.get("hdr_declaration_gap"):
         rows += _hdr_rows(video)
 
     failed = [r["check"] for r in rows if not r["ok"]]

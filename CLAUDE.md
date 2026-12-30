@@ -70,6 +70,7 @@ passthrough, Matroska, foreign tracks       one mkvmerge strip, read straight fr
 passthrough, other container                one ffmpeg conversion from import/, dropping foreign tracks as it goes
 encode                                      one ffmpeg run from import/:  conversion, strip and encode together
 flags, HDR declaration, tags, statistics    header edits, plus one full read for the statistics
+packet measurement                          one full read of the source and one of each file it is compared against
 packet count verification                   one full read of the source and one of the output
 ```
 
@@ -121,13 +122,13 @@ OPENSSL      openssl       tls.py
 
 'RENDER_NODE' is read by Config alone:  'gpu.probe' takes the cfg, and the encode command takes the node from the decision's stored 'params'.
 
-EVERY TOOL RUNS THROUGH 'app/runner.py'.  'runner.run' is the one captured subprocess call, with 'PROBE_TIMEOUT' for a probe, 'EDIT_TIMEOUT' for a header edit and no timeout for a full-file rewrite;  'runner.run_cancellable' is the tracked encode of section 19;  'runner.failure' is the one rendering of an exit code with the tail of both streams, since mkvpropedit reports on stdout.
+EVERY TOOL RUNS THROUGH 'app/runner.py'.  'runner.run' is the one captured subprocess call, with 'PROBE_TIMEOUT' for a probe, 'EDIT_TIMEOUT' for a header edit and no timeout for a full-file rewrite;  'runner.run_lines' streams a packet listing to a callback under 'EDIT_TIMEOUT', since a lossless audio track lists millions of packets;  'runner.run_cancellable' is the tracked encode of section 19;  'runner.failure' is the one rendering of an exit code with the tail of both streams, since mkvpropedit reports on stdout.
 
 ## 6.  The chain
 
 ```
 DETECTED     size stable across two polls, mtime quiet
-PROBED       one ffprobe pass, classify movie or tv
+PROBED       one ffprobe pass and one packet read, classify movie or tv
 SCREENED     minimum standards           fail -> collected, see below
 IDENTIFIED   provider ID resolution      fail -> collected; transient -> retry with backoff
 COMPARED     against complete/ and the library   loss -> QUARANTINE, ambiguous or in-flight sibling -> collected
@@ -163,7 +164,7 @@ A ROW'S SOURCE PATH FOLLOWS ITS FILE.  'source_path' is unique across rows, so '
 
 A ROW LEAVES READY TO PROMOTE WHEN ITS OUTPUT LEAVES 'complete/', AND LEAVES QUARANTINED WHEN ITS FILE LEAVES '.quarantine'.  'orchestrator._close_collected', on every poll outside DRY_RUN, moves a PUBLISHED or CLEANUP row whose 'output_path' is gone to QUARANTINED while its retired source remains, and forgets it, or a QUARANTINED row, once no file remains at any of its paths.  The test is 'state.files_present', reported by 'webui.annotate' as 'files_gone'.  Nothing on disk is touched.
 
-PROGRESS IS COUNTED IN ITS OWN UNIT, NEVER A PERCENTAGE FROM A PROXY.  ffmpeg's progress 'out_time' is the lowest last-muxed timestamp across the output streams, so a copied forced subtitle track parks it at its last cue.  'orchestrator._progress_handler' reads 'frame=' against 'probe.total_frames', the video track's 'NUMBER_OF_FRAMES' or duration times frame rate;  the row carries 'frame', 'total_frames', 'fps' and 'eta_s', and the tile reads 'x / y frames'.  The repair copy reports 'copied_bytes' against 'total_bytes', and a copy stage the growing file's size against the source.  A running title carries a live phase in '_progress' from 'Orchestrator._phase', which 'webui.annotate' shows as 'display_stage' in place of the stored stage, the last step completed.
+PROGRESS IS COUNTED IN ITS OWN UNIT, NEVER A PERCENTAGE FROM A PROXY.  ffmpeg's progress 'out_time' is the lowest last-muxed timestamp across the output streams, so a copied forced subtitle track parks it at its last cue.  'orchestrator._progress_handler' reads 'frame=' against 'probe.total_frames', the measured frame count or duration times frame rate;  the row carries 'frame', 'total_frames', 'fps' and 'eta_s', and the tile reads 'x / y frames'.  The repair copy reports 'copied_bytes' against 'total_bytes', and a copy stage the growing file's size against the source.  A running title carries a live phase in '_progress' from 'Orchestrator._phase', which 'webui.annotate' shows as 'display_stage' in place of the stored stage, the last step completed.
 
 THE TWO PATHS OUT OF ROUTED SHARE NOTHING BEFORE VERIFIED.  A passthrough title is staged, flag-repaired, tagged and checked at READY, each step acting on the work file its one write produced.  An encode-bound title has no work file until the encoder has run, per section 4:  it goes from ROUTED to ENCODING, what READY checks is checked inside VERIFIED, and the one check that would fall between, a Dolby Vision RPU with no container record, is made at routing from the PROBED probe, per section 12.
 
@@ -177,7 +178,7 @@ TWO ORDERINGS ARE LOAD BEARING.  IDENTIFICATION AND THE COMPARISON HAPPEN BEFORE
 
 EVERY OTHER STABLE FILE IN 'import/' GOES TO QUARANTINE AT ONCE.  Nothing reads an '.nfo', an external subtitle or artwork, and a folder holding one could never be pruned.  'orchestrator._quarantine_leftover' moves the file to 'complete/.quarantine' at its path relative to 'import/' ('paths.leftover_path') and prunes the folder.  The stability test is the video's own, so a partial download left quiet under a name neither '.part' nor dotted is quarantined as it stands.  Under DRY_RUN nothing moves.
 
-'encode.job' IS THE ONE NON-VIDEO FILE THE PIPELINE READS, AND ITS VALUES LIVE ON THE ROW.  'orchestrator._override' parses a sidecar beside the source into the row's 'override' at detection, routing and encoding, and returns the stored values when none is there, so the overrides hold across every hold, retry and force.  The file is left alone while its folder holds a video or a '.part', and is quarantined like any other file once it does not.  'reset_for_reimport' clears the stored values.  A transfer paused longer than the quiet window produces a truncated file that fails ffprobe or the standards gate and holds.
+'encode.job' IS THE ONE NON-VIDEO FILE THE PIPELINE READS, AND ITS VALUES LIVE ON THE ROW.  'orchestrator._override' parses a sidecar beside the source into the row's 'override' at detection, routing and encoding, and returns the stored values when none is there, so the overrides hold across every hold, retry and force.  The file is left alone while its folder holds a video or a '.part', and is quarantined like any other file once it does not.  'reset_for_reimport' clears the stored values.  A transfer paused longer than the quiet window produces a truncated file, which section 7's missing-end rule holds.
 
 'poll_interval' IS BELOW 'mtime_quiet', ENFORCED by 'Settings.update', because the size condition compares against a PREVIOUS poll, so the quiet window has to contain one.
 
@@ -193,6 +194,9 @@ BOTH KINDS
   baked-in letterbox no worse than 20 px
   not a sample or extras file
   weighted video bitrate at least 1000 / 2000 / 4000 / 8000 kbps for SD / 720p / 1080p / 2160p
+  packets end no more than 5 s before the duration the container states
+  no gap over 5 s inside the video or a kept audio track
+  video and kept audio start and end within 30 s of each other
 
 MOVIES
   display resolution at least 1920x800, computed width * SAR / height
@@ -204,6 +208,10 @@ TELEVISION
 ```
 
 THE GATE IS THE MINIMUM STANDARDS RULE SET, AND THE FIGURES ABOVE ARE ITS DEFAULTS.  'rules.RULES' is the one list:  every Library Quality Report column carries a rule with a fixed method ('at least', 'at most', 'above', 'is', 'absent', 'present', or 'passes' off the audit's check rows), a standard stored as a setting, and an ignore flag, 'ignore_<rule>'.  An ignored rule is still measured and shown, and neither highlights nor gates.  'standards.screen' is 'rules.evaluate' over 'standards.values' with only the gating rules, so the gate and the report share one implementation.  The display and runtime floors are per-kind settings, 'min_display_width', 'min_display_height' and 'min_runtime_min', 0 meaning no floor, rendered as a movie row and an episode row;  'letterbox_bars_px' and 'keep_langs' are global.  A rule with no documented standard ships ignored with an empty standard.
+
+AN ARRIVAL IS MEASURED FROM ITS PACKETS, NEVER FROM ITS STATISTICS TAGS, because a re-encode or a remux carries its source's tags forward unchanged.  'probe.probe' with 'measure' lists every packet once, on the stream index the probe chose, since 'v:0' can be cover art, and replaces the video bitrate, frame count, frame rate and duration with the measured ones.  A frame rate within 'FRAME_RATE_TOLERANCE' of the container's keeps the container's exact figure.  The replaced figures stay in 'video.claimed', and the PROBED history line shows both.  The arrival, every incumbent and an in-flight sibling are measured, so one method produces both sides of a comparison;  the audit and the output probe read the tags, the output's being written by this pipeline.  A file whose packets cannot be read lands in FAILED and never falls back to the tags.
+
+THREE COMPLETENESS RULES READ THAT MEASUREMENT.  'missing_s' is the stated duration less the end of the last packet of any track, 'gap_s' the longest stretch without a packet inside the video or a kept audio track, and 'short_s' the most that one of those tracks starts late or ends early against the others.  Subtitles are exempt from the last two, being sparse by nature.  The shortfall limit is the loosest because complete releases carry audio that ends seconds before or after the picture.  The three limits are unmeasured, and the columns are blank in the report.  A TRUNCATED AVI OR TS PASSES 'missing_s', because ffprobe derives their duration from the data present.
 
 A RULE IS REPAIRABLE OR IT GATES, NEVER BOTH.  A repairable rule is section 27's repair set, which the passthrough path corrects, so it marks a library file red and never holds an arrival.  Every other rule marks a library file yellow and holds an arrival at SCREENED, except the two that need the library:  'Episodes in file' reads the season folder, and 'Dolby Vision record' is held by section 12 instead.  A rule switched on from ignored gates like any other.  The letterbox rule reads cropdetect, which does not run at SCREENED, so it fires in the report only.
 
@@ -276,7 +284,7 @@ Cropdetect runs at COMPARED on both sides, on letterbox candidates only, a 16:9 
 
 COMPARATIVE HERE.  Gate 6 compares two files and sets no floor;  the one bitrate floor is section 7's per-class rule on the same weighted figure.
 
-THE FIGURE IS THE VIDEO TRACK'S OWN BPS, ON BOTH SIDES.  'probe._video_bitrate' reads the 'BPS' or 'BPS-eng' tag, then NUMBER_OF_BYTES times 8 over the track's DURATION, then ffprobe's stream 'bit_rate', which Matroska often omits.  A side with none is measured in 'compare.measure' from its video packet sizes, in the pass that counts its frames, over the video duration or else the container's.  The fallback is the comparison's alone:  the section 7 floor and the report read the tags.
+THE FIGURE IS THE VIDEO TRACK'S OWN PACKET BYTES OVER ITS MEASURED DURATION, ON BOTH SIDES, per section 7, and the section 7 floor reads the same figure on an arrival.  The report and the published column read the tags:  'probe._video_bitrate' takes the 'BPS' or 'BPS-eng' tag, then NUMBER_OF_BYTES times 8 over the track's DURATION, then ffprobe's stream 'bit_rate', which Matroska often omits, and 'compare.measure' counts the packets of an output with none.
 
 RAW BITRATE ACROSS CODECS IS NOT A QUALITY COMPARISON, so the figures are weighted first:
 
@@ -568,21 +576,21 @@ The data in a flattened block is normally correct, so the repair is structural, 
 
 A Matroska file declares its HDR metadata twice:  mastering display colour volume (ST 2086) and content light level (MaxCLL, MaxFALL) as bitstream SEI, ffprobe's frame side data, and in the track's Colour and MasteringMetadata elements, ffprobe's stream side data.  A player, and any tool reading only '-show_streams', sees the container, and x265 output from a source with no side data has full SEI and an empty container.
 
-THE PROBE READS BOTH SURFACES.  'probe.probe' keeps the container's figures from the stream side data, and for any stream '_is_hdr' accepts it runs a second, narrow ffprobe over the first twelve frames for the SEI.  'hdr_declaration_gap' names every declaration the bitstream carries that the container lacks or states differently.  The bitstream is authoritative:  a container that disagrees with its own SEI is repaired to match, and the change is recorded in the stage history.
+THE PROBE READS BOTH SURFACES.  'probe.probe' keeps the container's figures from the stream side data, and for every file runs a second, narrow ffprobe over the first twelve frames for the SEI and the bitstream's own color primaries, transfer and matrix.  A color value the bitstream states replaces the container's in every reader, the HDR test included, because ffprobe's stream entry reports a container's color over the bitstream's;  where the bitstream states none, the container's stands.  The container's own values stay in 'colour_declared'.  'hdr_declaration_gap' names every declaration the bitstream carries that the container lacks or states differently.  The bitstream is authoritative:  a container that disagrees with its own SEI or its own color values is repaired to match, and the change is recorded in the stage history.
 
 A ZERO CONTENT LIGHT PAIR IS WRITTEN LIKE ANY OTHER, AND READ BACK THROUGH MKVMERGE.  libavformat surfaces the element only when both values are non-zero, so for an HDR stream with no content light from ffprobe, 'probe.probe' reads 'max_content_light' and 'max_frame_light' from 'mkvmerge -J', and a present element is a declaration whatever its numbers.
 
-THE REPAIR IS A HEADER EDIT ON THE REMUX PATH.  'media.repair_hdr_declaration' runs beside 'fix_flags_and_language', through mkvpropedit, and writes the ST 2086 chromaticities and luminances and the two light levels from the bitstream figures.  mkvpropedit takes floats and spells the properties 'color-', not 'colour-';  A file with no mastering metadata on either surface is left alone;  HLG is legitimate without it.  The DOVI configuration record is out of reach for a header edit.
+THE REPAIR IS A HEADER EDIT ON THE REMUX PATH.  'media.repair_hdr_declaration' runs beside 'fix_flags_and_language', through mkvpropedit, and writes the ST 2086 chromaticities and luminances, the two light levels and the three color properties from the bitstream figures.  Color is compared only when either surface says HDR.  mkvpropedit takes floats and spells the properties 'color-', not 'colour-';  A file with no mastering metadata on either surface is left alone;  HLG is legitimate without it.  The DOVI configuration record is out of reach for a header edit.
 
 NEITHER REMUX PATH LOSES THE DECLARATION AND NEITHER CREATES ONE.  mkvmerge ('strip_foreign') and 'ffmpeg -c copy' both preserve the Colour element and leave an absent one absent, so only the passthrough path needs the repair;  an encode heals the container itself, the HEVC decoder exporting the SEI as side data for the muxer.
 
-THE GATE FAILS ON LOSS, NEVER ON ABSENCE.  'tags.check_hdr' runs inside 'readiness', at READY on the passthrough path and at VERIFIED on both, with the PROBED probe as its baseline.  A declaration the source carried on either surface that the output's container lacks is a hold, and so is a colour tag that changed.  A declaration the output gained is fine.
+THE GATE FAILS ON LOSS, NEVER ON ABSENCE.  'tags.check_hdr' runs inside 'readiness', at READY on the passthrough path and at VERIFIED on both, with the PROBED probe as its baseline.  A declaration the source carried on either surface that the output's container lacks is a hold, and so is a colour tag that changed or that contradicts the output's own bitstream.  A declaration the output gained is fine.
 
-DOLBY VISION IS READ FROM THE CONTAINER'S DOVI CONFIGURATION RECORD, dv_profile and rpu_present_flag in the v:0 side data, and survives a '-c copy' remux intact with any mastering metadata.  The probe also notes an RPU in the bitstream, and one with no container record is held, never repaired:  a passthrough title at READY through 'tags.check_hdr', an encode-bound title at routing through 'orchestrator._dolby_vision_record', since its encode would run as plain HDR10 and drop the RPU.  Plain HDR10 with no RPU is not Dolby Vision and encodes normally.  A DV title is never AV1-encoded and in practice never encoded at all, per section 14;  no extraction tool is in the image.
+DOLBY VISION IS READ FROM THE CONTAINER'S DOVI CONFIGURATION RECORD, dv_profile and rpu_present_flag in the video stream's side data, and survives a '-c copy' remux intact with any mastering metadata.  The probe also notes an RPU in the bitstream, and one with no container record is held, never repaired:  a passthrough title at READY through 'tags.check_hdr', an encode-bound title at routing through 'orchestrator._dolby_vision_record', since its encode would run as plain HDR10 and drop the RPU.  Plain HDR10 with no RPU is not Dolby Vision and encodes normally.  A DV title is never AV1-encoded and in practice never encoded at all, per section 14;  no extraction tool is in the image.
 
 ### Statistics
 
-Every file carries per-track BPS, DURATION, NUMBER_OF_FRAMES and NUMBER_OF_BYTES, written with '--add-track-statistics-tags' and READ BACK by comparison gate 6.
+Every file carries per-track BPS, DURATION, NUMBER_OF_FRAMES and NUMBER_OF_BYTES, written with '--add-track-statistics-tags' and READ BACK by the audit, the report and the published column of the comparison.  Gate 6 measures both of its sides from their packets, per section 7.
 
 USE '--tags global:' AND NEVER '--tags all:', which destroys per-track statistics.  The global: form replaces only untargeted tags, BUT some files store statistics as global tags and those ARE destroyed, so ALWAYS re-check the byte-sum ratio after writing global tags and re-run '--add-track-statistics-tags' when it is zero;  'tags.write_tags' does this and returns the ratio.  A trailing '--add-track-statistics-tags' is REQUIRED after any container conversion, after mkvpropedit-only edits, and after an encode.
 
@@ -783,7 +791,7 @@ Letterboxing            metadata first, cropdetect only on real candidates
 
 TRAP:  COMPARE VIDEO STREAM DURATION, NOT CONTAINER DURATION.  After a language strip the container figure can drop by minutes with nothing lost, because the longest stream was a removed subtitle track.
 
-WHAT 'orchestrator._verify' ACTUALLY RUNS:  video stream duration, video packet count in against out, the chapter count against the PROBED probe's, the statistics byte-sum ratio, and the readiness check, which carries the structural tag test, section 12's HDR invariant and section 13's subtitle check.  The 'in' side of both counts is the source in 'import/', so on either path one comparison covers the conversion, the strip and the encode together.  The output is probed once and that probe serves readiness and the output measurement.  The full decode scan is deliberately NOT implemented:  it costs a complete read of the output per title, and an encode preserves the video packet count exactly, which is why that check is an equality rather than a tolerance.
+WHAT 'orchestrator._verify' ACTUALLY RUNS:  duration, video packet count in against out, the chapter count against the PROBED probe's, the statistics byte-sum ratio, and the readiness check, which carries the structural tag test, section 12's HDR invariant and section 13's subtitle check.  The 'in' side of both counts is the source in 'import/', so on either path one comparison covers the conversion, the strip and the encode together.  The duration is 'probe.video_duration', which falls back to the container's figure where ffprobe states none for the stream, as on every Matroska file, so the trap above applies to it.  Neither check sees a defect the source already carries, which section 7's completeness rules hold at SCREENED.  The output is probed once and that probe serves readiness and the output measurement.  The full decode scan is deliberately NOT implemented:  it costs a complete read of the output per title, and an encode preserves the video packet count exactly, which is why that check is an equality rather than a tolerance.
 
 TRAP:  a decode scan does NOT catch dropped audio.  Surviving packets are valid and there is simply a hole in the timeline.
 
@@ -828,7 +836,7 @@ Do not report these as defects.
 
 CLAIMED BYTES EXCEED FILE SIZE.  zlib-compressed PGS tracks are counted uncompressed;  only an overshoot above roughly 1.5x means stale tags.
 
-VIDEO BPS EXCEEDS WHOLE-FILE BITRATE.  BPS is computed over the track's own duration, not the container's.  Comparison gate 6 is not affected, since it reads video-track BPS on both sides.
+VIDEO BPS EXCEEDS WHOLE-FILE BITRATE.  BPS is computed over the track's own duration, not the container's.  Comparison gate 6 is not affected, since it measures the video track over its own duration on both sides.
 
 A STREAM WITH NO STATISTICS TAGS.  Cover-art mjpeg streams are never tagged.
 
@@ -1059,6 +1067,7 @@ a path component breaks a section 9 rule  republish through the pipeline
 segment title differs from the tag TITLE  mkvpropedit
 statistics missing or stale               statistics refresh
 HDR declaration short of the bitstream    mkvpropedit, section 12
+HDR color values against the bitstream    mkvpropedit, section 12
 a single-numbered file whose length says  listed with its range name, no repair
   two episodes
 ```
@@ -1076,7 +1085,7 @@ THE TWO-EPISODE LISTING PROPOSES AND DOES NOT ACT.  A television file whose on-d
 
 Repairing a naming finding is the same Import as any other:  rung 1 reads the embedded block, verifies it, and the published names are regenerated from it.  For a folder-only defect that copies every file in the folder through the pipeline;  renaming the folder by hand is the cheaper route and remains the operator's, per section 2.
 
-THE AUDIT STORES THE MEASUREMENT, AND THE REPORT JUDGES IT AT READ TIME.  'assess' keeps the container summary, the cropdetect result ('media.detect_crop_for', candidates only, 0 px for no bars), the tag structure and the statistics ratio in 'measured' beside the check rows.  'report.build_row' runs 'standards.values' and 'rules.evaluate' over them with the current settings, so a rule change shows with no rescan.  'frame_count' is the statistics tag's alone;  the full-decode count is not run.
+THE AUDIT STORES THE MEASUREMENT, AND THE REPORT JUDGES IT AT READ TIME.  'assess' keeps the container summary, the cropdetect result ('media.detect_crop_for', candidates only, 0 px for no bars), the tag structure and the statistics ratio in 'measured' beside the check rows.  'report.build_row' runs 'standards.values' and 'rules.evaluate' over them with the current settings, so a rule change shows with no rescan.  The sweep reads no packets, so the bitrate and 'frame_count' are the statistics tags', the frame rate and duration the container's, and the three completeness columns are blank.
 
 THE AUDIT'S 'findings' FIGURE IS THE REPORT'S JUDGMENT, NOT THE AUDIT'S:  the files with a broken rule that is not ignored, 'report.count_broken' over the stored measurements with the current settings.  'Auditor.broken_count' recounts after a settings change, a rescan and a pass, and at most once per 'BROKEN_COUNT_INTERVAL' during one, since every page polls '/api/status'.  The sweep's per-file log line carries no verdict.
 

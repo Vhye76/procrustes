@@ -866,8 +866,11 @@ class Orchestrator:
 
     #----- Stages, in chain order
     def _probe(self, title_id, source):
-        container = probemod.probe(source, keep_langs=self.settings.get("keep_langs"), oshash=True).container
-        self.store.advance(title_id, state.PROBED, "probed", probe=container)
+        with self._phase(title_id, "measuring"):
+            container = probemod.probe(
+                source, keep_langs=self.settings.get("keep_langs"), oshash=True, measure=True,
+            ).container
+        self.store.advance(title_id, state.PROBED, probemod.describe_measurement(container), probe=container)
         return container
 
     def _classify(self, title_id, source):
@@ -1056,7 +1059,9 @@ class Orchestrator:
                 title_id, os.path.basename(incumbent_path), where,
             )
             try:
-                incumbent_container = probemod.probe(incumbent_path, keep_langs=keep_langs).container
+                incumbent_container = probemod.probe(
+                    incumbent_path, keep_langs=keep_langs, measure=True,
+                ).container
             except probemod.ProbeError as exc:
                 verdicts.append("incumbent in %s unreadable: %s" % (where, exc))
                 continue
@@ -1147,7 +1152,7 @@ class Orchestrator:
         keep_langs = self.settings.get("keep_langs")
         profile = self.settings.profile(kind)
         try:
-            sibling_container = probemod.probe(path, keep_langs=keep_langs).container
+            sibling_container = probemod.probe(path, keep_langs=keep_langs, measure=True).container
             new_crop, old_crop = self._crop_pair(title_id, (source, container), (path, sibling_container), crops)
             measured = compare.measure(
                 path, crop=old_crop, keep_langs=keep_langs, efficiency=profile.get("codec_efficiency"),
@@ -1461,7 +1466,7 @@ class Orchestrator:
                     "subtitle %s flagged forced from the track name" % ", ".join(flags["named_forced"])
                 )
             video = probemod.probe(work, keep_langs=profile["keep_langs"]).video
-            if video.get("hdr"):
+            if video.get("hdr") or video.get("hdr_declaration_gap"):
                 repair = media.repair_hdr_declaration(work, video)
                 if repair["repaired"]:
                     detail.append(

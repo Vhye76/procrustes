@@ -405,13 +405,13 @@ def _carried(video, name):
 
 def check_hdr(video, baseline=None):
     problems = []
-    if not video.get("hdr") and not (baseline or {}).get("hdr"):
+    gap = video.get("hdr_declaration_gap") or []
+    if not video.get("hdr") and not (baseline or {}).get("hdr") and not gap:
         return problems
 
-    gap = video.get("hdr_declaration_gap") or []
     if gap:
         problems.append(
-            "hdr declaration short of the bitstream: container lacks %s" % ", ".join(gap)
+            "hdr declaration short of the bitstream: container lacks or contradicts %s" % ", ".join(gap)
         )
 
     #----- loss against the baseline is a hold;  absence on both surfaces is not.

@@ -91,6 +91,9 @@ MEASURED = (
     ("frame_rate", "frame rate", None),
     ("frame_count", "frame count", None),
     ("duration_s", "runtime seconds", None),
+    ("missing_s", "seconds missing from the end", None),
+    ("gap_s", "longest gap in seconds", None),
+    ("short_s", "track shortfall in seconds", None),
     ("colour_primaries", "colour primaries", None),
     ("colour_transfer", "colour transfer", None),
     ("colour_space", "colour space", None),
@@ -149,6 +152,7 @@ def attributes(container, path=None, crop=None, tag_structure=None, statistics_r
     audio = container.get("audio") or []
     subtitles = container.get("subtitles") or []
     duration = video.get("duration") or container.get("container_duration")
+    measured = container.get("measured") or {}
     return {
         "path": str(path) if path else None,
         "codec": video.get("codec"),
@@ -169,6 +173,9 @@ def attributes(container, path=None, crop=None, tag_structure=None, statistics_r
         "frame_rate": round(float(video.get("frame_rate") or 0.0), 5) or None,
         "frame_count": int(video.get("frame_count") or 0) or None,
         "duration_s": round(float(duration), 3) if duration else None,
+        "missing_s": measured.get("missing_s"),
+        "gap_s": measured.get("gap_s"),
+        "short_s": measured.get("short_s"),
         "colour_primaries": video.get("color_primaries"),
         "colour_transfer": video.get("color_transfer"),
         "colour_space": video.get("color_space"),
@@ -221,6 +228,7 @@ def measure(path, crop=None, keep_langs=None, efficiency=None, container=None):
     container = dict(container)
     video = dict(container.get("video") or {})
     container["video"] = video
+    #----- only a container probed without 'measure' can lack these.
     if not video.get("frame_count") or not video.get("bitrate"):
         totals = None
         try:

@@ -1,12 +1,14 @@
+import collections
 import logging
 import subprocess
 import threading
 
 log = logging.getLogger("runner")
 
-#----- a probe and a header edit are bounded;  a full-file rewrite runs without a timeout.
+#----- a probe, a header edit and a packet listing are bounded, the listing at the edit's limit;  a full-file rewrite runs without a timeout.
 PROBE_TIMEOUT = 600
 EDIT_TIMEOUT = 3600
+STDERR_LINES = 50
 
 
 #----- Process execution
@@ -27,6 +29,41 @@ class Result:
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
+
+
+#----- stdout goes to the callback a line at a time, since a lossless audio track lists millions of packets.
+def run_lines(cmd, on_line, timeout):
+    log.debug("running %s", " ".join(str(c) for c in cmd))
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+    )
+    errors = collections.deque(maxlen=STDERR_LINES)
+    drainer = threading.Thread(target=errors.extend, args=(proc.stderr,), name="stderr-drain", daemon=True)
+    drainer.start()
+    expired = threading.Event()
+
+    def expire():
+        expired.set()
+        proc.kill()
+
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        for line in proc.stdout:
+            on_line(line)
+        proc.wait()
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        drainer.join(timeout=10)
+        proc.stdout.close()
+    if expired.is_set():
+        errors.append("stopped after %d s" % timeout)
+    log.debug("exit %d from %s", proc.returncode, cmd[0])
+    return Result(proc.returncode, "", "".join(errors))
 
 
 #----- The tracked encode;  stdout is ffmpeg's '-progress' stream, one key=value per line.

@@ -57,6 +57,21 @@ CONTENT_LIGHT_PROPERTIES = (
     ("max_content", "max-content-light"),
     ("max_average", "max-frame-light"),
 )
+#----- ffprobe's color names against the ITU-T H.273 codes Matroska stores.
+COLOUR_PROPERTIES = {
+    "color_primaries": ("color-primaries", {
+        "bt709": 1, "bt470m": 4, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7,
+        "bt2020": 9, "smpte428": 10, "smpte431": 11, "smpte432": 12,
+    }),
+    "color_transfer": ("color-transfer-characteristics", {
+        "bt709": 1, "bt470m": 4, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7,
+        "bt2020-10": 14, "bt2020-12": 15, "smpte2084": 16, "arib-std-b67": 18,
+    }),
+    "color_space": ("color-matrix-coefficients", {
+        "bt709": 1, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7,
+        "bt2020nc": 9, "bt2020c": 10, "ictcp": 14,
+    }),
+}
 
 _CROP_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
 _YMIN_RE = re.compile(r"lavfi\.signalstats\.YMIN=(\d+)")
@@ -344,6 +359,20 @@ def repair_hdr_declaration(path, video):
             args += ["--set", "%s=%s" % (prop, value)]
             written[prop] = value
         result["repaired"].append("content_light")
+    if "colour" in gap:
+        stated = video.get("colour_bitstream") or {}
+        edits = []
+        for key in probemod.colour_mismatch(video):
+            prop, codes = COLOUR_PROPERTIES[key]
+            edits.append((prop, codes.get(stated[key])))
+        #----- a name with no code leaves every color property alone, never a half-repaired set.
+        if any(code is None for _, code in edits):
+            result["unrepairable"].append("colour")
+        else:
+            for prop, code in edits:
+                args += ["--set", "%s=%d" % (prop, code)]
+                written[prop] = str(code)
+            result["repaired"].append("colour")
     if "dolby_vision" in gap:
         result["unrepairable"].append("dolby_vision")
         log.warning(

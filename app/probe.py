@@ -19,6 +19,9 @@ MASTERING_SIDE_DATA = "Mastering display metadata"
 CONTENT_LIGHT_SIDE_DATA = "Content light level metadata"
 CHROMATICITY_TOLERANCE = 1e-4
 LUMINANCE_TOLERANCE = 1e-3
+FRAME_RATE_TOLERANCE = 0.01
+COLOUR_KEYS = ("color_primaries", "color_transfer", "color_space")
+COLOUR_UNSTATED = ("", "unknown", "unspecified", "reserved", "n/a")
 HDR_DECLARATIONS = ("mastering_display", "content_light", "dolby_vision")
 BITSTREAM_KEY = {
     "mastering_display": "mastering_bitstream",
@@ -156,7 +159,7 @@ class Probe:
         return d
 
 
-def probe(path, keep_langs=None, oshash=False):
+def probe(path, keep_langs=None, oshash=False, measure=False):
     keep_langs = tuple(keep_langs or KEEP_LANGS)
     log.debug("probing %s", path)
     data = ffprobe_json(
@@ -190,12 +193,18 @@ def probe(path, keep_langs=None, oshash=False):
     if video is None:
         raise ProbeError("no decodable video stream in %s" % path)
 
-    if video["hdr"]:
-        #----- ffprobe surfaces the element only when both values are non-zero;  mkvmerge reports it at any value.
-        if video["content_light"] is None and "matroska" in (fmt.get("format_name") or ""):
-            video["content_light"] = _matroska_content_light(path)
-        video.update(bitstream_hdr(path))
-        video["hdr_declaration_gap"] = hdr_declaration_gap(video)
+    #----- ffprobe's stream entry reports the container's color over the bitstream's, so a value the bitstream states replaces it.
+    video["hdr_declared"] = video["hdr"]
+    video["colour_declared"] = {key: video.get(key) for key in COLOUR_KEYS}
+    video.update(bitstream_hdr(path, video["index"]))
+    video.update(video["colour_bitstream"])
+    video["hdr"] = _is_hdr(video)
+    video["hdr_format"] = _hdr_format(video)
+    video["colour_tagged"] = _is_colour_tagged(video)
+    #----- ffprobe surfaces the element only when both values are non-zero;  mkvmerge reports it at any value.
+    if video["hdr"] and video["content_light"] is None and "matroska" in (fmt.get("format_name") or ""):
+        video["content_light"] = _matroska_content_light(path)
+    video["hdr_declaration_gap"] = hdr_declaration_gap(video)
 
     container = {
         "video": video,
@@ -228,6 +237,8 @@ def probe(path, keep_langs=None, oshash=False):
             if (t["language"] or "und").lower() not in keep_langs
         ],
     }
+    if measure:
+        measure_packets(path, container, keep_langs)
     log.info(
         "probed %s: %s %sx%s, %ss, %d audio, %d subtitle",
         os.path.basename(str(path)), video.get("codec"),
@@ -242,7 +253,7 @@ def probe(path, keep_langs=None, oshash=False):
     )
     if video.get("hdr_declaration_gap"):
         log.info(
-            "%s under-declares its HDR metadata: container lacks %s carried in the bitstream",
+            "%s misdeclares its HDR metadata: container lacks or contradicts %s carried in the bitstream",
             os.path.basename(str(path)), ", ".join(video["hdr_declaration_gap"]),
         )
     return Probe(path, data, container)
@@ -391,6 +402,7 @@ def _video_bitrate(s):
         return None
 
 
+#----- Measurement from the packets
 def video_packet_totals(path):
     rc, out, err = _run([
         FFPROBE, "-v", "error", "-select_streams", "v:0",
@@ -412,6 +424,147 @@ def video_packet_totals(path):
     return {"packets": packets, "bytes": total}
 
 
+class _Track:
+    __slots__ = ("packets", "bytes", "start", "end", "gap", "gap_at")
+
+    def __init__(self):
+        self.packets = 0
+        self.bytes = 0
+        self.start = None
+        self.end = None
+        self.gap = 0.0
+        self.gap_at = 0.0
+
+    def add(self, stamp, duration):
+        if self.end is None:
+            self.start = stamp
+            self.end = stamp
+        #----- packets come in decode order, so a gap opens from the latest end seen and a reordered frame opens none.
+        elif stamp - self.end > self.gap:
+            self.gap = stamp - self.end
+            self.gap_at = self.end
+        if stamp < self.start:
+            self.start = stamp
+        if stamp + duration > self.end:
+            self.end = stamp + duration
+
+
+def _read_tracks(path):
+    tracks = {}
+
+    def read(line):
+        fields = line.split(",")
+        try:
+            index = int(fields[0])
+            size = int(fields[4])
+        except (IndexError, ValueError):
+            return
+        track = tracks.get(index)
+        if track is None:
+            track = tracks[index] = _Track()
+        track.packets += 1
+        track.bytes += size
+        stamp = _float_or_none(fields[1])
+        #----- an AVI's video packets can carry a decode timestamp alone.
+        if stamp is None:
+            stamp = _float_or_none(fields[2])
+        if stamp is not None:
+            track.add(stamp, _float_or_none(fields[3]) or 0.0)
+
+    proc = runner.run_lines(
+        [
+            FFPROBE, "-v", "error",
+            "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time,size",
+            "-of", "csv=p=0", str(path),
+        ],
+        read, timeout=runner.EDIT_TIMEOUT,
+    )
+    if proc.returncode != 0:
+        raise ProbeError("packets unreadable on %s: %s" % (path, runner.failure(proc)))
+    return tracks
+
+
+def measure_packets(path, container, keep_langs):
+    video = container["video"]
+    tracks = _read_tracks(path)
+    shown = tracks.get(video["index"])
+    if shown is None or shown.end is None or shown.end <= shown.start:
+        raise ProbeError("no timed video packets in %s" % path)
+    span = shown.end - shown.start
+    stated = container.get("container_duration")
+    #----- a remux or a re-encode carries its source's statistics tags forward, so the file's own figures are only claims.
+    video["claimed"] = {
+        "bitrate": video.get("bitrate"),
+        "frame_count": video.get("frame_count"),
+        "frame_rate": video.get("frame_rate"),
+        "duration": stated,
+    }
+    video["bitrate"] = int(round(shown.bytes * 8 / span))
+    video["frame_count"] = shown.packets
+    video["duration"] = round(span, 3)
+    rate = shown.packets / span
+    #----- a rate the packets confirm keeps the container's exact figure.
+    if abs(rate - (video.get("frame_rate") or 0.0)) > FRAME_RATE_TOLERANCE:
+        video["frame_rate"] = round(rate, 3)
+
+    kept = [("video", shown)]
+    for number, track in enumerate(container.get("audio") or [], 1):
+        if track["language"] in keep_langs:
+            kept.append(("audio track %d" % number, tracks.get(track["index"])))
+    timed = [(name, track) for name, track in kept if track is not None and track.end is not None]
+    start = min(track.start for _, track in timed)
+    end = max(track.end for _, track in timed)
+    gap_track, widest = max(timed, key=lambda item: item[1].gap)
+    short_track, short = "video", 0.0
+    for name, track in kept:
+        #----- a kept track with no packets is absent for the whole span.
+        if track is None or track.end is None:
+            absent = end - start
+        else:
+            absent = max(track.start - start, end - track.end)
+        if absent > short:
+            short_track, short = name, absent
+    #----- every track counts here, subtitles included, since the stated duration covers the longest of them.
+    last = max(track.end for track in tracks.values() if track.end is not None)
+    container["measured"] = {
+        "missing_s": round(max(0.0, stated - last), 2) if stated else None,
+        "gap_s": round(widest.gap, 2),
+        "gap_track": gap_track,
+        "gap_at_s": round(widest.gap_at, 2),
+        "short_s": round(short, 2),
+        "short_track": short_track,
+    }
+    log.info("%s: %s", os.path.basename(str(path)), describe_measurement(container))
+
+
+def _clock(seconds):
+    seconds = int(seconds)
+    return "%d:%02d:%02d" % (seconds // 3600, seconds // 60 % 60, seconds % 60)
+
+
+def describe_measurement(container):
+    video = container.get("video") or {}
+    claimed = video.get("claimed") or {}
+    measured = container.get("measured") or {}
+
+    def pair(value, claim, form):
+        return "%s (%s claimed)" % (form % value, form % claim if claim else "none")
+
+    parts = [
+        pair(video["bitrate"] / 1000.0, (claimed.get("bitrate") or 0) / 1000.0, "%.0f kbps"),
+        pair(video["frame_count"], claimed.get("frame_count"), "%d frames"),
+        pair(video["frame_rate"], claimed.get("frame_rate"), "%.3f fps"),
+        pair(video["duration"], claimed.get("duration"), "%.1f s"),
+        "longest gap %.2f s in %s at %s" % (
+            measured["gap_s"], measured["gap_track"], _clock(measured["gap_at_s"])),
+        "%s short by %.2f s" % (measured["short_track"], measured["short_s"]),
+    ]
+    if measured.get("missing_s") is not None:
+        parts.append("%.2f s missing from the end" % measured["missing_s"])
+    return "measured " + ", ".join(parts)
+
+
+#----- Dolby Vision and HDR detection
 def _dolby_vision(s):
     for side in s.get("side_data_list") or []:
         if "dv_profile" in side or side.get("side_data_type") == "DOVI configuration record":
@@ -498,15 +651,25 @@ def _same_mastering(a, b):
 
 def hdr_declaration_gap(video):
     gap = []
-    mastering = video.get("mastering_bitstream")
-    if mastering and not _same_mastering(mastering, video.get("mastering_display")):
-        gap.append("mastering_display")
-    light = video.get("content_light_bitstream")
-    if light and light != video.get("content_light"):
-        gap.append("content_light")
+    if video.get("hdr"):
+        mastering = video.get("mastering_bitstream")
+        if mastering and not _same_mastering(mastering, video.get("mastering_display")):
+            gap.append("mastering_display")
+        light = video.get("content_light_bitstream")
+        if light and light != video.get("content_light"):
+            gap.append("content_light")
     if video.get("dv_in_bitstream") and not video.get("dolby_vision"):
         gap.append("dolby_vision")
+    if (video.get("hdr") or video.get("hdr_declared")) and colour_mismatch(video):
+        gap.append("colour")
     return gap
+
+
+#----- a container that states no color reads as matching, because ffprobe fills its stream entry from the bitstream.
+def colour_mismatch(video):
+    declared = video.get("colour_declared") or {}
+    stated = video.get("colour_bitstream") or {}
+    return [key for key in COLOUR_KEYS if key in stated and stated[key] != (declared.get(key) or "").lower()]
 
 
 def _is_colour_tagged(s):
@@ -571,20 +734,25 @@ def _stream_summary(s):
 
 
 #----- Direct stream queries
-def bitstream_hdr(path, frames=BITSTREAM_SAMPLE_FRAMES):
+def bitstream_hdr(path, index, frames=BITSTREAM_SAMPLE_FRAMES):
     data = ffprobe_json(
         path,
         [
-            "-select_streams", "v:0",
+            "-select_streams", str(index),
             #----- '%+#N' reads N frames from the start, enough to meet the SEI without decoding the file.
             "-read_intervals", "%%+#%d" % int(frames),
-            "-show_entries", "frame=pts:frame_side_data",
+            "-show_entries", "frame=pts,%s:frame_side_data" % ",".join(COLOUR_KEYS),
         ],
     )
     mastering = None
     light = None
     dv = False
+    colour = {}
     for frame in data.get("frames") or []:
+        for key in COLOUR_KEYS:
+            value = str(frame.get(key) or "").lower()
+            if key not in colour and value not in COLOUR_UNSTATED:
+                colour[key] = value
         for side in frame.get("side_data_list") or []:
             kind = side.get("side_data_type") or ""
             if kind == MASTERING_SIDE_DATA and mastering is None:
@@ -594,14 +762,16 @@ def bitstream_hdr(path, frames=BITSTREAM_SAMPLE_FRAMES):
             elif "Dolby Vision" in kind:
                 dv = True
     log.debug(
-        "bitstream of %s: mastering=%s content_light=%s dolby_vision=%s over %d frame(s)",
+        "bitstream of %s: mastering=%s content_light=%s dolby_vision=%s colour=%s over %d frame(s)",
         os.path.basename(str(path)), mastering is not None, light is not None, dv,
+        "/".join(colour.get(key, "unstated") for key in COLOUR_KEYS),
         len(data.get("frames") or []),
     )
     return {
         "mastering_bitstream": mastering,
         "content_light_bitstream": light,
         "dv_in_bitstream": dv,
+        "colour_bitstream": colour,
     }
 
 
